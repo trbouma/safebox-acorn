@@ -11,6 +11,7 @@ import bolt11
 import aioconsole
 import logging
 import httpx
+from acorn.mint_checks import checkstate, MintRateLimitedError
 import math
 from zoneinfo import ZoneInfo
 from datetime import timezone
@@ -108,7 +109,7 @@ from acorn.func_utils import (
     name_to_hex,
     recover_nsec_from_seed,
     seed_phrase_matches_nsec,
-    split_proofs_instance,
+    batch_proofs_by_size,
 )
 
 from python_blossom import BlossomClient, Blob as BlossomBlob
@@ -10547,9 +10548,18 @@ class Acorn:
             from .incoming import proofs_event, validate_proofs
             if not proofs_arg:
                 raise ValueError('Proof delivery cannot be empty')
+            if len({self.known_mints[p.id] for p in proofs_arg}) != 1:
+                raise ValueError('A proof delivery must use one mint')
             if replicate_relays and replicate_relays != [self.home_relay]:
                 raise ValueError('Prepared proof delivery currently uses the home relay only')
-            events = prepared_events if prepared_events is not None else [proofs_event(self, proofs_arg)]
+            if prepared_events is not None:
+                events = prepared_events
+            else:
+                batches = batch_proofs_by_size(
+                    NIP60Proofs(mint=self.known_mints[proofs_arg[0].id], proofs=proofs_arg),
+                    self.max_proof_event_size,
+                )
+                events = [proofs_event(self, batch.proofs) for batch in batches]
             validate_proofs(self, events, proofs_arg)
             if prepare_only:
                 return events
@@ -10581,22 +10591,19 @@ class Acorn:
             for each in proofs_arg:
                 nip60_proofs.proofs.append(each)
     
-            #TODO Do some error checking on size of record
-
-            record = nip60_proofs.model_dump_json()
-            self.logger.debug("op=add_proofs_obj status=record_length length=%s proofs=%s", len(record), len(nip60_proofs.proofs))
-
-            if len(record) > self.max_proof_event_size:
-                self.logger.warning("Record length %s is greater than max, splitting proofs", len(record))
-                split_proofs = split_proofs_instance(original=nip60_proofs, num_splits=math.ceil(len(record)/self.max_proof_event_size))
-                
-                for each in split_proofs:
-                    records_to_write.append(each.model_dump_json())
-            else:
-                records_to_write =[record]
+            batches = batch_proofs_by_size(nip60_proofs, self.max_proof_event_size)
+            records_to_write = [batch.model_dump_json() for batch in batches]
+            self.logger.info(
+                "op=add_proofs_obj status=batched proofs=%s batches=%s max_payload_bytes=%s limit_bytes=%s",
+                len(proofs_arg), len(batches),
+                max(len(record.encode('utf-8')) for record in records_to_write),
+                self.max_proof_event_size,
+            )
             
 
             for each in records_to_write:
+                if len(each.encode('utf-8')) > self.max_proof_event_size:
+                    raise ValueError('Proof batch exceeds payload byte limit')
                 payload_encrypt = my_enc.encrypt(each,to_pub_k=self.pubkey_hex)
                 n_msg = Event(kind=7375,
                             content=payload_encrypt,
@@ -10605,12 +10612,13 @@ class Acorn:
                 published_events.append(n_msg)
 
             async with ClientPool(write_relays) as c:
-                for n_msg in published_events:
+                for n_msg, payload in zip(published_events, records_to_write):
                     self.logger.debug(
-                        "op=add_proofs_obj status=published event_id=%s kind=%s payload_bytes=%s",
+                        "op=add_proofs_obj status=published event_id=%s kind=%s payload_bytes=%s encrypted_content_bytes=%s",
                         n_msg.id,
                         n_msg.kind,
-                        len(record),
+                        len(payload.encode('utf-8')),
+                        len(n_msg.content.encode('utf-8')),
                     )
                     c.publish(n_msg)
                 await asyncio.sleep(0.2)
@@ -11063,6 +11071,10 @@ class Acorn:
         """Remove only mint-confirmed spent proofs while the wallet lock is held."""
         await self._load_proofs()
         report = await self.check_proofs()
+        if report.get('mint_rate_limited'):
+            raise MintRateLimitedError(
+                'Mint rate-limited (HTTP 429); proof verification is inconclusive; no proofs were removed'
+            )
         if report["status"] in {"inconclusive", "incompatible"}:
             raise RuntimeError(
                 f"Mint proof state is {report['status']}; no proofs were removed. "
@@ -11077,7 +11089,7 @@ class Acorn:
                 keyset_proofs = [proof for proof in self.proofs if str(proof.id) == keyset]
                 ys = [self._canonical_proof_y(proof) for proof in keyset_proofs]
                 async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
-                    response = await client.post(
+                    response = await checkstate(client,
                         url=f"{mint_url.rstrip('/')}/v1/checkstate",
                         json={"Ys": ys},
                         headers={"Content-Type": "application/json"},
@@ -11499,7 +11511,7 @@ class Acorn:
                     continue
 
                 try:
-                    response = await client.post(
+                    response = await checkstate(client,
                         url=f"{mint_url.rstrip('/')}/v1/checkstate",
                         json={"Ys": [proof_y for _, proof_y, _ in proof_rows]},
                         headers=headers,
@@ -11518,6 +11530,9 @@ class Acorn:
                         )
                 except Exception as exc:
                     error = f"Unable to check keyset {keyset} at {mint_url}: {exc}"
+                    if isinstance(exc, MintRateLimitedError):
+                        keyset_report['rate_limited'] = True
+                        report['mint_rate_limited'] = True
                     keyset_report["error"] = error
                     report["errors"].append(error)
                     keyset_states["UNKNOWN"]["proof_count"] = len(proof_rows)
@@ -11565,7 +11580,7 @@ class Acorn:
                         legacy_keyset_report
                     )
                     try:
-                        legacy_response = await client.post(
+                        legacy_response = await checkstate(client,
                             url=f"{mint_url.rstrip('/')}/v1/checkstate",
                             json={"Ys": [cached_y for _, cached_y in legacy_rows]},
                             headers=headers,

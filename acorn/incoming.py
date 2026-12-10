@@ -26,7 +26,7 @@ def proofs_event(wallet, proofs):
     if any(wallet.known_mints[p.id] != mint for p in proofs):
         raise ValueError('A proof delivery must use one mint')
     payload = NIP60Proofs(mint=mint, proofs=proofs).model_dump_json()
-    if len(payload) > wallet.max_proof_event_size:
+    if len(payload.encode('utf-8')) > wallet.max_proof_event_size:
         raise ValueError('Prepared proof batch exceeds event size limit')
     event = Event(kind=7375, pub_key=wallet.pubkey_hex,
                   content=ExtendedNIP44Encrypt(wallet.k).encrypt(payload, to_pub_k=wallet.pubkey_hex))
@@ -38,7 +38,10 @@ def validate_proofs(wallet, events, proofs):
     actual = []
     for raw in events:
         event = validate_event(wallet, raw, 7375)
-        payload = NIP60Proofs.model_validate_json(ExtendedNIP44Encrypt(wallet.k).decrypt(event.content, for_pub_k=wallet.pubkey_hex))
+        plaintext = ExtendedNIP44Encrypt(wallet.k).decrypt(event.content, for_pub_k=wallet.pubkey_hex)
+        if len(plaintext.encode('utf-8')) > wallet.max_proof_event_size:
+            raise ValueError('Prepared proof batch exceeds payload byte limit')
+        payload = NIP60Proofs.model_validate_json(plaintext)
         if any(wallet.known_mints[p.id] != payload.mint for p in payload.proofs):
             raise ValueError('Prepared proofs have a different mint')
         actual.extend(p.model_dump_json() for p in payload.proofs)

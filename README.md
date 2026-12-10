@@ -253,6 +253,36 @@ wrapper and native `liboqs` library still need to be a compatible pair.
 
 ## Testing
 
+### Mint proof-check rate limits
+
+Read-only NUT-07 proof checks and the reconciliation recheck retry HTTP 429 up
+to three total requests, with exponential backoff and jitter. `Retry-After`
+seconds and HTTP dates are respected. A call waits at most ten seconds in
+backoff (HTTP request timeouts are separate); a longer server delay stops the
+check rather than triggering an early retry. A process-local endpoint cooldown
+also applies to subsequent wallet checks in that process. It does not coordinate
+independent CLI processes, containers or hosts. Proof-state results are not cached.
+
+Exhausted checks remain UNKNOWN/inconclusive and block spending without pruning
+proofs. This retry policy does not apply to swaps, melts or other mutations.
+Live tests pause ten seconds between tests by default; set
+`ACORN_LIVE_TEST_PAUSE` to 0–60 seconds to adjust (0 disables pacing). This reduces
+bursts but cannot guarantee avoidance of a mint's shared/IP-based limits.
+Suitability reports identify typed mint rate-limit blockers separately from
+relay failures, including when an operation wraps the original exception.
+
+### Proof-record payload batching
+
+Proof persistence batches complete proofs by serialized UTF-8 byte size. The
+`max_proof_event_size` setting (default 16,384) bounds each plaintext proof-record
+payload, including its mint metadata, not the final encrypted Nostr event.
+Encryption, encoding and event framing require additional relay size headroom.
+Uneven proof sizes are accounted for; an individual proof that cannot fit with
+its metadata fails before any batch is published. Prepared incoming proof
+deliveries use the same batching, and replayed prepared payloads are size-checked.
+Batch logs report the maximum plaintext size and per-event logs distinguish
+plaintext bytes from encrypted-content bytes without logging proof contents.
+
 ### Cash mint candidate fallback
 
 Unquoted cash token issuance and single-keyset Lightning payments try eligible

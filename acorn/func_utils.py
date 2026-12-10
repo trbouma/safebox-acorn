@@ -201,6 +201,28 @@ def seed_phrase_matches_nsec(seed_phrase: str | None, nsec: str) -> bool:
 
 
 
+def batch_proofs_by_size(original: NIP60Proofs, max_bytes: int) -> List[NIP60Proofs]:
+    """Keep complete proofs in order, bounding each serialized UTF-8 payload."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("Proof payload byte limit must be a positive integer")
+    batches = []
+    current = []
+    for proof in original.proofs:
+        candidate = original.model_copy(update={"proofs": current + [proof]})
+        if len(candidate.model_dump_json().encode('utf-8')) <= max_bytes:
+            current.append(proof)
+            continue
+        if current:
+            batches.append(original.model_copy(update={"proofs": current}))
+        current = [proof]
+        single = original.model_copy(update={"proofs": current})
+        if len(single.model_dump_json().encode('utf-8')) > max_bytes:
+            raise ValueError("A single proof plus record metadata exceeds the proof payload byte limit")
+    if current:
+        batches.append(original.model_copy(update={"proofs": current}))
+    return batches
+
+
 def split_proofs_instance(original: NIP60Proofs, num_splits: int = 2) -> List[NIP60Proofs]:
     if num_splits <= 0:
         raise ValueError("num_splits must be greater than zero")

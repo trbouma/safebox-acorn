@@ -15,6 +15,48 @@ import yaml
 UNSUITABLE_RELAYS: dict[str, str] = {}
 RELAY_SUITABILITY_RESULTS: dict[str, dict] = {}
 DEFAULT_TEST_MINT = "https://mint.getsafebox.app"
+REQUIRED_RELAY_CAPABILITIES = frozenset({
+    "burn-sweep-transfer", "gift-wrapped-ecash-transfer",
+    "disposable-token-round-trip", "external-entropy-bootstrap-recovery-burn",
+    "grove-blob-put-get", "private-record-put-get-list-delete",
+})
+
+
+class TransferFinalizationIncomplete(AssertionError):
+    """Delivery was observed but mint finalization remains unconfirmed."""
+
+
+def record_suitability_outcome(scenario, test_name, phase, outcome, error=None):
+    """Record pytest blockers without copying potentially sensitive exceptions."""
+    result = _relay_result(scenario['relay'])
+    result['scenario'] = scenario['name']
+    if outcome == 'passed':
+        return
+    # This optional maintenance skip follows a verified token round trip.
+    if (outcome == 'skipped' and phase == 'call'
+            and test_name == 'test_live_disposable_wallet_token_and_proof_maintenance_round_trip'
+            and 'disposable-token-round-trip' in result['capabilities']
+            and str(error) == 'Token round-trip passed; per-proof swap/repair tests require a zero-input-fee mint'):
+        result.setdefault('optional_skips', []).append('per-proof maintenance requires a zero-input-fee mint')
+        return
+    category = 'Environment/unknown'
+    reason = 'test did not complete; inspect detailed test output'
+    causes = list(exception_chain(error)) if error is not None else []
+    from acorn.mint_checks import MintRateLimitedError
+    if any(isinstance(e, MintRateLimitedError) for e in causes):
+        category = 'Mint rate-limited'
+        reason = 'HTTP 429 blocked proof verification; this is not a relay failure'
+    elif any(isinstance(e, TransferFinalizationIncomplete) for e in causes):
+        category = 'Finalization blocked'
+        reason = 'transfer received but mint finalization unconfirmed; underlying cause requires investigation'
+    elif any(re.search(r'does not advertise keyset|Unable to read keyset fees|cannot cover .*input fee|insufficient balance', str(e), re.I) for e in causes):
+        category = 'Mint/funding environment'
+        reason = 'mint metadata, fees or funding prevented completion'
+    elif error is not None and is_timeout_error(error):
+        reason = 'operation timed out; responsible dependency not established'
+    result.setdefault('blocked_checks', []).append(
+        f'{category}: {test_name} ({phase}, {outcome}): {reason}'
+    )
 
 
 def confirmed_transfer_amount(result: dict, tendered: int) -> int:
@@ -26,10 +68,12 @@ def confirmed_transfer_amount(result: dict, tendered: int) -> int:
                 if relay in reason:
                     relay_rate_limited(relay, "incoming-transfer", "HTTP 429 while accessing relay")
                     skip_if_relay_unsuitable(relay)
-    assert result.get("confirmed_count") == 1, (
-        "Transfer was not finalized. Check op=sweep_ecash_transfers status=pending "
-        "logs for the matching event_id; acceptance_error_type identifies the exception class.", result
-    )
+    if result.get("confirmed_count") != 1:
+        error_type = TransferFinalizationIncomplete if result.get('provisional_count', 0) else AssertionError
+        raise error_type(
+            "Transfer was not finalized. Check op=sweep_ecash_transfers status=pending "
+            "logs for the matching event_id; acceptance_error_type identifies the exception class.", result
+        )
     assert result.get("provisional_count", 0) == 0, result
     assert not result.get("failed"), result
     amount = int(result["accepted_amount"])
@@ -232,15 +276,27 @@ def relay_suitability_summary_rows() -> list[dict]:
         unsuitable = result["unsuitable"]
         rate_limited = result.get("rate_limited", [])
         elapsed = max(0.0, monotonic() - result["started_at"])
-        status = "Suitable" if suitable_caps and not unsuitable else "Unsuitable as tested"
-        if not suitable_caps and not unsuitable:
-            status = "No suitability result"
+        missing = REQUIRED_RELAY_CAPABILITIES - set(suitable_caps)
+        blocked = result.get('blocked_checks', [])
+        status = "Suitable" if not missing and not blocked else "Incomplete; suitability not established"
+        if (missing and not blocked and set(suitable_caps) == {'paced-first-time-user-journey'}):
+            status = 'User journey passed; implementation suitability not established'
         if unsuitable:
-            observed = "; ".join(unsuitable)
+            status = "Unsuitable as tested"
+        if unsuitable:
+            observed = "Relay failures: " + "; ".join(unsuitable)
+            if suitable_caps:
+                observed += "; Passed " + ", ".join(sorted(suitable_caps))
         elif suitable_caps:
             observed = "Passed " + ", ".join(sorted(suitable_caps))
         else:
             observed = "No relay capabilities completed"
+        if missing:
+            observed += "; Missing required checks: " + ", ".join(sorted(missing))
+        if blocked:
+            observed += "; " + "; ".join(blocked)
+        if result.get('optional_skips'):
+            observed += "; Optional checks skipped: " + "; ".join(result['optional_skips'])
         if rate_limited:
             if not unsuitable:
                 status = "Rate-limited; suitability not fully reassessed"

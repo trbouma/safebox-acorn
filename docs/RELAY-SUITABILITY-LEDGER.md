@@ -41,7 +41,43 @@ non-applicable mint-specific maintenance check (for example, zero-input-fee
 per-proof repair) need not invalidate the relay assessment when the required
 funded transfer and token round-trip checks passed.
 
-### Service certification rule
+### Reading the automated report
+
+The implementation report says **Suitable** only after all six required checks
+pass: burn/sweep transfer, gift-wrapped transfer, disposable token round trip,
+entropy bootstrap/recovery/burn, Blossom put/get, and private-record lifecycle.
+A partial selection of tests is not a full assessment. Setup, call and teardown
+failures or unapproved skips prevent a complete pass even if earlier capabilities
+were recorded as successful. Successful checks remain visible.
+
+- **Unsuitable as tested / Relay failures:** an explicit relay capability check
+  identified a failure. This is evidence about the tested deployment, not every
+  deployment of that relay implementation.
+- **Mint/funding environment:** known keyset metadata, fee or funding failures
+  blocked the workflow; they do not establish relay incompatibility.
+- **Mint rate-limited:** proof checking exhausted its bounded HTTP 429 retries
+  or encountered an active mint cooldown. Proofs remain unverified, not spent;
+  this is not attributed to the relay. Live tests default to a ten-second gap
+  between tests (`ACORN_LIVE_TEST_PAUSE`, 0–60 seconds).
+- **Finalization blocked:** the transfer was received but mint finalization was
+  not confirmed. Inspect the pending-transfer logs; this alone does not identify
+  whether the underlying cause was the mint, wallet, or a persistence dependency.
+- **Environment/unknown:** a test failed, timed out, or skipped without sufficient
+  attribution. Unknown causes are not automatically classified as relay failures.
+- **Rate-limited:** the existing explicitly attributed relay-rate-limit result
+  remains inconclusive for full suitability.
+
+The zero-input-fee per-proof maintenance skip is an explicit optional exception
+only after the required token round trip passed. A successful paced user journey
+alone does not establish implementation suitability. Other live tests without a
+relay scenario, such as external-address payment checks, keep their ordinary
+pytest outcomes and are not attributed to every relay in the report.
+
+Classification uses conservative known failure categories and does not copy raw
+exceptions, tokens or wallet payloads into ledger rows. Retained disposable
+wallets and pending payments still require inspection before funded retries.
+
+### Service certification rule (both assessments)
 
 For this project's suitability matrix, a service is **certified as tested only
 when both assessments pass**, with recorded evidence applicable to that
