@@ -10207,6 +10207,40 @@ class Acorn:
                 f"Mint {mint_base_url} advertised an invalid input fee for keyset {keyset_id}"
             ) from exc
 
+    async def _select_melt_candidate(self, invoice, amount, keyset_proofs, keyset_amounts, *, timeout, headers):
+        """Try quote/fee checks only; never swap or submit a melt here."""
+        last_error = None
+        for key in sorted(keyset_amounts, key=lambda k: keyset_amounts[k]):
+            if keyset_amounts[key] < amount:
+                continue
+            try:
+                fee_ppk = await self._keyset_input_fee_ppk(key)
+                mint = normalize_mint_url(self.known_mints[key])
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.post(
+                        url=f"{mint}/v1/melt/quote/bolt11",
+                        json={"request": invoice, "unit": "sat"}, headers=headers,
+                    )
+                    response.raise_for_status()
+                quote = PostMeltQuoteResponse(**response.json())
+                needed, input_fee = self._melt_amount_with_input_fee(
+                    amount + int(quote.fee_reserve), fee_ppk,
+                )
+                selected, remaining, swap_fee = self._select_proofs_for_net_amount(
+                    keyset_proofs[key], needed, fee_ppk,
+                )
+            except (RuntimeError, ValueError, TypeError, httpx.HTTPError) as exc:
+                last_error = exc
+                self.logger.warning(
+                    "op=select_melt_candidate status=skipped keyset=%s error_type=%s",
+                    key, type(exc).__name__,
+                )
+                continue
+            return key, quote, needed, input_fee, selected, remaining, swap_fee, f"{mint}/v1/melt/bolt11"
+        if last_error is not None:
+            raise last_error
+        raise ValueError("No single keyset can fund this Lightning payment")
+
     def _source_mint_keysets(self, source_mint: str) -> list[dict]:
         source_mint = normalize_mint_url(source_mint)
         all_proofs, keyset_amounts = self._proofs_by_keyset()
@@ -12469,98 +12503,11 @@ class Acorn:
                     
                     self.logger.debug(f"chosen keyset for payment {chosen_keyset}")
                 
-                    # Now do the pay routine
-                    melt_quote_url = f"{self.known_mints[chosen_keyset]}/v1/melt/quote/bolt11"
-                    melt_url = f"{self.known_mints[chosen_keyset]}/v1/melt/bolt11"
-
-                    self.logger.debug("op=pay_multi status=single_keyset amount=%s", amount)
-                    data_to_send = {    "request": pr,
-                                        "unit": "sat"
-
-                                    }
-                    async with httpx.AsyncClient(timeout=timeout) as client:
-                        response = await client.post(url=melt_quote_url, json=data_to_send, headers=headers)
-                        response.raise_for_status()
-                    
-
-                    # print("post melt response:", response.json())
-                    post_melt_response = PostMeltQuoteResponse(**response.json())
-                    # print("mint response:", post_melt_response)
-                    proofs_to_use = []
-                    proof_amount = 0
-                    input_fee_ppk = await self._keyset_input_fee_ppk(chosen_keyset)
-                    amount_needed, melt_input_fee = self._melt_amount_with_input_fee(
-                        amount + int(post_melt_response.fee_reserve),
-                        input_fee_ppk,
-                    )
-                    self.logger.debug(
-                        "op=pay_multi status=amount_needed amount=%s "
-                        "lightning_fee_reserve=%s mint_input_fee=%s total=%s",
-                        amount,
-                        post_melt_response.fee_reserve,
-                        melt_input_fee,
-                        amount_needed,
-                    )
-                    if amount_needed > keyset_amounts[chosen_keyset]:
-                        self.logger.warning("op=pay_multi status=single_keyset_insufficient_switching")
-                        chosen_keyset = None
-                        for key in sorted(keyset_amounts, key=lambda k: keyset_amounts[k]):
-                            # print(key, keyset_amounts[key])
-                            if keyset_amounts[key] >= amount_needed:
-                                chosen_keyset = key
-                                self.logger.debug(f"new chosen keyset: {key}")
-                                break
-                        if not chosen_keyset:
-                            msg_out = "you don't have a sufficient balance in a keyset, you need to swap"
-                            raise ValueError(msg_out)
-
-                        # Adding in some additional error handling to head off a random fatal error    
-                        
-                        # Set to new mints and redo the calls
-                        melt_quote_url = f"{self.known_mints[chosen_keyset]}/v1/melt/quote/bolt11"
-                        melt_url = f"{self.known_mints[chosen_keyset]}/v1/melt/bolt11"
-                        # print(melt_quote_url,melt_url)
-                        # callback = lightning_address_pay(amount, lnaddress,comment=comment)
-                        # pr = callback['pr']        
-                        # print(pr)
-                        self.logger.debug("op=pay_multi status=retry_quote amount=%s", amount)
-                        data_to_send = {    "request": pr,
-                                        "unit": "sat"
-
-                                    }
-                        async with httpx.AsyncClient(timeout=timeout) as client:
-                            response = await client.post(url=melt_quote_url, json=data_to_send, headers=headers)
-                            response.raise_for_status()
-                        # print("post melt response:", response.json())
-                        post_melt_response = PostMeltQuoteResponse(**response.json())
-                        input_fee_ppk = await self._keyset_input_fee_ppk(chosen_keyset)
-                        amount_needed, melt_input_fee = self._melt_amount_with_input_fee(
-                            amount + int(post_melt_response.fee_reserve),
-                            input_fee_ppk,
-                        )
-                        if amount_needed > keyset_amounts[chosen_keyset]:
-                            raise ValueError(
-                                "you don't have a sufficient balance in one keyset "
-                                "after Lightning and mint input fees"
-                            )
-                        # print("mint response:", post_melt_response)
-                        
-                        
-                        
-                        if not chosen_keyset:
-                            msg_out ="insufficient balance in any one keyset, you need to swap!"
-                            raise ValueError(msg_out) 
-                        
-                    # Print now we should be all set to go
-                    
-                    self.logger.debug("---we have a sufficient mint balance---")
-                    
-                    # This is the part that needs to be added in multi
-                    proofs_to_use, proofs_from_keyset, swap_input_fee = (
-                        self._select_proofs_for_net_amount(
-                            keyset_proofs[chosen_keyset],
-                            amount_needed,
-                            input_fee_ppk,
+                    (chosen_keyset, post_melt_response, amount_needed, melt_input_fee,
+                     proofs_to_use, proofs_from_keyset, swap_input_fee, melt_url) = (
+                        await self._select_melt_candidate(
+                            pr, amount, keyset_proofs, keyset_amounts,
+                            timeout=timeout, headers=headers,
                         )
                     )
                         
@@ -12901,16 +12848,6 @@ class Acorn:
                     payment_preimage: str = None,
                     payment_hash: str = None,
                     description_hash: str = None): 
-        def _mint_error_with_body(action: str, response: httpx.Response) -> RuntimeError:
-            body_text = response.text.strip()
-            try:
-                body_text = json.dumps(response.json())
-            except Exception:
-                pass
-            return RuntimeError(
-                f"{action} failed with HTTP {response.status_code}: {body_text or '<empty body>'}"
-            )
-
         # decode amount from invoice
         melt_attempted = False
         try:
@@ -12949,109 +12886,13 @@ class Acorn:
                 raise ValueError("insufficient balance in any one keyset")
                
         
-            self.logger.debug(f"chosen keyset: {chosen_keyset}")
-            # Now do the pay routine
-            melt_quote_url = f"{self.known_mints[chosen_keyset]}/v1/melt/quote/bolt11"
-            melt_url = f"{self.known_mints[chosen_keyset]}/v1/melt/bolt11"
-            self.logger.debug("op=pay_multi_invoice status=endpoints_ready")
-            headers = { "Content-Type": "application/json"}
-            # callback = lightning_address_pay(amount, lnaddress,comment=comment)
-            pr = lninvoice        
-            self.logger.debug("op=pay_multi_invoice status=quote_request amount=%s", ln_amount)
-            data_to_send = {    "request": pr,
-                                "unit": "sat"
-
-                            }
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(url=melt_quote_url, json=data_to_send, headers=headers)
-                if response.is_error:
-                    raise _mint_error_with_body("melt quote request", response)
-            # check reponse for error
-            # print(f"mint response: {response.json()}")
-            response_json = response.json()
-            if response_json.get('code', None) == 11000:
-                raise RuntimeError("mint quote already paid!")
-            post_melt_response = PostMeltQuoteResponse(**response.json())
-            self.logger.debug(
-                "op=pay_multi_invoice status=quote_received fee_reserve=%s",
-                post_melt_response.fee_reserve,
-            )
-            proofs_to_use = []
-            proof_amount = 0
-            input_fee_ppk = await self._keyset_input_fee_ppk(chosen_keyset)
-            amount_needed, melt_input_fee = self._melt_amount_with_input_fee(
-                ln_amount + int(post_melt_response.fee_reserve),
-                input_fee_ppk,
-            )
-            self.logger.debug(
-                "op=pay_multi_invoice status=amount_needed amount=%s "
-                "lightning_fee_reserve=%s mint_input_fee=%s total=%s",
-                ln_amount,
-                post_melt_response.fee_reserve,
-                melt_input_fee,
-                amount_needed,
-            )
-            #FIXME There is something wrong with the logic here for chosen keysets
-            # This is paying via invoice not lnadress so need to fix 1775
-            if amount_needed > keyset_amounts[chosen_keyset]:
-                self.logger.debug("insufficient balance in keyset. you need to swap, or use another keyset")
-                chosen_keyset = None
-                for key in sorted(keyset_amounts, key=lambda k: keyset_amounts[k]):
-                    self.logger.debug(f"{key}, {keyset_amounts[key]}")
-                    if keyset_amounts[key] >= amount_needed:
-                        chosen_keyset = key
-                        self.logger.debug(f"new chosen keyset: {key}")
-                        break
-                if not chosen_keyset:
-                    msg_out="you don't have a sufficient balance in a keyset, you need to swap"
-                    raise ValueError(msg_out)
-                
-                # Set to new mints and redo the calls
-                melt_quote_url = f"{self.known_mints[chosen_keyset]}/v1/melt/quote/bolt11"
-                melt_url = f"{self.known_mints[chosen_keyset]}/v1/melt/bolt11"
-                self.logger.debug("op=pay_multi_invoice status=alternate_endpoints_ready")
-                # We already have the invoice in this function
-                # callback = lightning_address_pay(ln_amount, lninvoice,comment=comment)
-                # pr = callback['pr']   
-                pr = lninvoice     
-                self.logger.debug("op=pay_multi_invoice status=alternate_quote_request amount=%s", ln_amount)
-                data_to_send = {    "request": pr,
-                                "unit": "sat"
-
-                            }
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(url=melt_quote_url, json=data_to_send, headers=headers)
-                    if response.is_error:
-                        raise _mint_error_with_body("melt quote request", response)
-                post_melt_response = PostMeltQuoteResponse(**response.json())
-                input_fee_ppk = await self._keyset_input_fee_ppk(chosen_keyset)
-                amount_needed, melt_input_fee = self._melt_amount_with_input_fee(
-                    ln_amount + int(post_melt_response.fee_reserve),
-                    input_fee_ppk,
-                )
-                if amount_needed > keyset_amounts[chosen_keyset]:
-                    raise ValueError(
-                        "you don't have a sufficient balance in one keyset "
-                        "after Lightning and mint input fees"
-                    )
-                self.logger.debug(
-                    "op=pay_multi_invoice status=alternate_quote_received fee_reserve=%s",
-                    post_melt_response.fee_reserve,
-                )
-
-                if not chosen_keyset:
-                    msg_out ="insufficient balance in any one keyset, you need to swap!"
-                    raise ValueError(msg_out) 
-                
-            # Print now we should be all set to go
-        
-            self.logger.debug("---we have a sufficient mint---")
-            self.logger.debug("op=pay_multi_invoice status=mint_ready fee_reserve=%s", post_melt_response.fee_reserve)
-            proofs_to_use, proofs_from_keyset, swap_input_fee = (
-                self._select_proofs_for_net_amount(
-                    keyset_proofs[chosen_keyset],
-                    amount_needed,
-                    input_fee_ppk,
+            headers = {"Content-Type": "application/json"}
+            pr = lninvoice
+            (chosen_keyset, post_melt_response, amount_needed, melt_input_fee,
+             proofs_to_use, proofs_from_keyset, swap_input_fee, melt_url) = (
+                await self._select_melt_candidate(
+                    pr, ln_amount, keyset_proofs, keyset_amounts,
+                    timeout=timeout, headers=headers,
                 )
             )
                 
@@ -15473,6 +15314,7 @@ class Acorn:
             
             proofs_to_use = []
             proofs_from_keyset = []
+            candidate_error = None
             for key in sorted(keyset_amounts, key=lambda k: keyset_amounts[k]):
                 if fee_quote is not None and key != fee_quote['input_keyset']:
                     continue
@@ -15484,7 +15326,19 @@ class Acorn:
                 if keyset_amounts[key] < amount:
                     continue
 
-                input_fee_ppk = await self._keyset_input_fee_ppk(key)
+                try:
+                    input_fee_ppk = await self._keyset_input_fee_ppk(key)
+                except (RuntimeError, ValueError, TypeError, httpx.HTTPError) as exc:
+                    # A reviewed quote binds the funding keyset; never silently
+                    # substitute another mint after the caller approved its fees.
+                    if fee_quote is not None:
+                        raise
+                    candidate_error = exc
+                    self.logger.warning(
+                        "op=issue_token status=candidate_skipped keyset=%s error_type=%s",
+                        key, type(exc).__name__,
+                    )
+                    continue
                 candidate_proofs = sorted(
                     keyset_proofs[key],
                     key=lambda proof: int(proof.amount),
@@ -15515,6 +15369,11 @@ class Acorn:
             if not chosen_keyset:
                
                 self.logger.error("op=issue_token status=no_fee_eligible_keyset amount=%s", amount)
+                if candidate_error is not None:
+                    raise RuntimeError(
+                        "No usable keyset could fund the token; candidate fee lookup failed: "
+                        f"{candidate_error}"
+                    ) from candidate_error
                 raise ValueError(
                     "Insufficient balance in a single keyset after mint input fees; "
                     "swap or add funds before retrying."

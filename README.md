@@ -253,6 +253,21 @@ wrapper and native `liboqs` library still need to be a compatible pair.
 
 ## Testing
 
+### Cash mint candidate fallback
+
+Unquoted cash token issuance and single-keyset Lightning payments try eligible
+keysets in ascending balance order. If a candidate's fee metadata is unavailable
+(including an unadvertised legacy keyset), or its Lightning quote fails or cannot
+be funded including fees, Acorn tries the next eligible candidate before any swap
+or melt submission. Each Lightning candidate gets its own quote and fee calculation.
+Skipped proofs are preserved; missing fee metadata is never treated as zero fees.
+
+Fallback does not retry a payment at another mint after swap/melt submission or
+an ambiguous outcome. Existing recovery handling applies instead. Explicitly
+reviewed ecash fee quotes remain bound to their funding keyset and require a new
+review if funding or fees change. This does not change explicit mint transfers,
+Clear payment-request mint restrictions, or multipath-payment behaviour.
+
 Acorn uses pytest for repeatable tests. Test dependencies are dev-only and are
 not required by the installable runtime component.
 

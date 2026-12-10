@@ -197,6 +197,9 @@ async def test_invoice_payment_prepares_durable_nut08_change(monkeypatch):
     class QuoteResponse:
         is_error = False
 
+        def raise_for_status(self):
+            pass
+
         def json(self):
             return {
                 "quote": "invoice-quote",
