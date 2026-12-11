@@ -211,3 +211,60 @@ The resulting design changes are deliberately general:
 This incident did not indicate a loss of the wallet's confirmed proof balance.
 It demonstrated that delivery routing, receive position, receipt identity, and
 mint state must remain separate and explicitly reconciled.
+
+## Background mint request audit - December 2026
+
+Repeated HTTP 429 responses were observed at the mint's shared source-IP limit.
+That IP cannot distinguish OakGate, Safebox Web, Mainstay workers, or CLI tests
+behind the same exit node. Source review identifies these request paths, not
+their measured contribution on the deployed versions:
+
+| Caller | Mint activity |
+| --- | --- |
+| OakGate ecash inbox | Relay-only discovery; provisional receipt settlement can check existing proofs and redeem tokens. Empty receipt lists do not trigger proof-state checks. |
+| OakGate Lightning worker | Durable minting checks pending invoice quotes, normally every five seconds; expired quotes are checked hourly. These are not NUT-07 checks. |
+| Safebox Web service worker | Due quote discovery, paid-quote reconciliation, and delivery. Discovery has per-mint transient-error cooldowns and persisted deadlines. The 0.5-second worker tick is not itself a mint request. |
+| Safebox reserve funding | Pending funding requests are checked at ten-second intervals. |
+| Foreground wallet actions and tests | Explicit verification, payment preflight, receipt acceptance, and maintenance can call `/v1/checkstate`. |
+
+OakGate now translates Acorn's `pending_count` into its worker's `retry_pending`
+signal. Previously, settlement could return unresolved receipts without raising
+and be treated as a successful poll. With the default 30-second inbox interval,
+repeated unresolved settlement now backs off to 60, 120, 240, then 300 seconds.
+Its database retains the retry count; successful resolution resets it. Explicit
+wakes can bring work forward. The backoff applies to the whole wallet inbox,
+so new external transfers can take longer to discover while older receipts remain
+unresolved. Pending tokens are preserved.
+
+Acorn's read-only NUT-07 helper retains its limit of three requests and ten
+seconds of backoff per call. After exhausting retries it applies at least a
+60-second endpoint cooldown, retaining any longer `Retry-After`. Concurrent
+successes cannot clear a newer rate-limit deadline, and sleepers recheck it
+before sending. Deadlines are process-local, not shared across containers or
+durable across restarts. They cover NUT-07, not every mint endpoint.
+Successful proof states are never cached, and mint mutations are not retried by
+this helper. Rate limiting remains inconclusive: it does not justify pruning
+proofs, crediting pending funds, or bypassing spend verification.
+
+### Deployment verification
+
+Deploy the Acorn changes into each application image that uses it, plus the
+OakGate adapter change. Updating a development environment does not change
+running containers. Confirm installed versions before comparing traffic.
+No mint configuration or proof-state migration is needed.
+
+During a quiet observation window, avoid funded tests and manual refresh loops.
+Compare equal-duration mint access-log counts by endpoint and HTTP status with
+each application's timestamped logs. OakGate should report
+`phase=settle_ecash status=retry` for unresolved receipts, with progressively
+longer intervals. Its separate Lightning worker logs `Payment retry` errors;
+Safebox logs provider settlement failures separately. Neither a phase completion
+nor a worker tick means a mint request was sent.
+
+For definitive per-service attribution behind shared egress, use trusted
+proxy-side metrics or separately identifiable service routes. Record only
+service, endpoint class, status, count, and latency. Never record proof secrets,
+tokens, keys, request/response bodies, invoices, or quote identifiers. Do not
+rotate exit nodes to evade the limit. A shared cross-process request budget and
+bounded settlement queues remain follow-up work if aggregate demand still
+exceeds the mint's limit.

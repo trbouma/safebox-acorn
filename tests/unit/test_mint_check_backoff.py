@@ -69,6 +69,55 @@ async def test_other_http_errors_not_retried():
     assert client.post.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_exhausted_checks_pause_other_wallets(clock):
+    client = type('Client', (), {'post': AsyncMock(return_value=response(429))})()
+    with pytest.raises(checks.MintRateLimitedError):
+        await checks.checkstate(client, url=URL, json={}, headers={})
+    other = type('Client', (), {'post': AsyncMock(return_value=response(200))})()
+    with pytest.raises(checks.MintRateLimitedError):
+        await checks.checkstate(other, url=URL, json={}, headers={})
+    other.post.assert_not_awaited()
+    clock[0] += 60
+    await checks.checkstate(other, url=URL, json={}, headers={})
+    other.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_inflight_success_preserves_new_cooldown(clock):
+    async def post(**kwargs):
+        checks._cooldowns[URL] = clock[0] + 120
+        return response(200)
+    client = type('Client', (), {'post': AsyncMock(side_effect=post)})()
+    await checks.checkstate(client, url=URL, json={}, headers={})
+    assert checks._cooldowns[URL] == 120
+
+
+@pytest.mark.asyncio
+async def test_sleep_rechecks_extended_cooldown(clock, monkeypatch):
+    checks._cooldowns[URL] = 1
+    async def sleep(delay):
+        clock[0] += delay
+        checks._cooldowns[URL] = clock[0] + 120
+    monkeypatch.setattr(checks.asyncio, 'sleep', sleep)
+    client = type('Client', (), {'post': AsyncMock(return_value=response(200))})()
+    with pytest.raises(checks.MintRateLimitedError):
+        await checks.checkstate(client, url=URL, json={}, headers={})
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inflight_429_cannot_shorten_cooldown(clock):
+    async def post(**kwargs):
+        checks._cooldowns[URL] = clock[0] + 120
+        return response(429, '1')
+    client = type('Client', (), {'post': AsyncMock(side_effect=post)})()
+    with pytest.raises(checks.MintRateLimitedError):
+        await checks.checkstate(client, url=URL, json={}, headers={})
+    assert checks._cooldowns[URL] == 120
+    client.post.assert_awaited_once()
+
+
 def test_report_classifies_wrapped_mint_limit(monkeypatch):
     from tests import helpers
     monkeypatch.setattr(helpers, 'RELAY_SUITABILITY_RESULTS', {})
