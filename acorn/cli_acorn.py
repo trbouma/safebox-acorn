@@ -570,6 +570,9 @@ def _format_proof_check(report: dict) -> str:
 @click.pass_context
 def cli(ctx, config_path, verbose):
     global file_path, config_directory, CONFIG_LOAD_ERROR, LOGGING_LEVEL
+    if ctx.invoked_subcommand == 'test-protected-relay':
+        _configure_cli_logging(verbose)
+        return  # Disposable keys only: do not load or harden wallet configuration.
     if config_path:
         requested_path = _resolve_config_path(config_path)
         if requested_path != file_path:
@@ -3264,6 +3267,30 @@ def copy_records(destination_relay, destination_blossom, source_blossom, allow_p
     asyncio.run(run_copy())
 
 
+@click.command('test-protected-relay', help='Test protected kind 39991 with disposable keys; no wallet or funds required.')
+@click.option('--relay', required=True, help='Explicit ws:// or wss:// target relay URL.')
+@click.option('--timeout', type=click.FloatRange(min=1, max=120), default=20, show_default=True,
+              help='Timeout in seconds per network operation.')
+@click.option('--yes', is_flag=True, help='Skip confirmation of synthetic relay writes.')
+def test_protected_relay(relay, timeout, yes):
+    from acorn.protected_relay_test import run_canary, validate_relay
+    try:
+        validate_relay(relay)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint='--relay') from None
+    click.echo(f'Target: {relay}\nUses disposable keys and kind 39991 only; wallet records and funds are untouched.')
+    click.echo('Publishes a synthetic record and a public deletion request. Failed cleanup may leave the synthetic record behind.')
+    if not yes:
+        click.confirm('Run this test against the target relay?', abort=True)
+    try:
+        asyncio.run(run_canary(relay, timeout=timeout, report=click.echo))
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise click.ClickException(str(exc)) from None
+        raise click.ClickException(f'Canary test incomplete ({type(exc).__name__})') from None
+
+
+cli.add_command(test_protected_relay)
 cli.add_command(records)
 cli.add_command(info)
 cli.add_command(init)

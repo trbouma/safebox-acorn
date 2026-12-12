@@ -13,6 +13,7 @@ live account to generate these help blocks.
 
 ## Index
 
+- [`acorn test-protected-relay`](#test-protected-relay)
 - [`acorn (global options)`](#global-options)
 - [`acorn abandon-transfer`](#abandon-transfer)
 - [`acorn accept_token`](#accept-token)
@@ -1309,3 +1310,57 @@ Options:
   -r, --relays TEXT   comma-separated relays to search for the event
   --help              Show this message and exit.
 ```
+
+## acorn test-protected-relay { #test-protected-relay }
+
+Run a live, wallet-independent smoke test of Spurline's protected-kind canary:
+
+```bash
+poetry run acorn test-protected-relay --relay wss://spurline.safebox.dev
+```
+
+```text
+Usage: acorn test-protected-relay [OPTIONS]
+
+Options:
+  --relay TEXT     Explicit ws:// or wss:// target relay URL. [required]
+  --timeout FLOAT  Timeout in seconds per network operation. [default: 20; 1–120]
+  --yes            Skip confirmation of synthetic relay writes.
+  --help           Show this message and exit.
+```
+
+The target must already enforce author-only reads for kind **39991**, support
+NIP-42, and allow author deletion. Use the configured public relay URL, not an
+alias. No initialized Acorn wallet, funds, mint access, or production wallet
+authentication setting is needed. Temporary keys are generated in memory and
+are neither printed nor saved. Kind **37375** is not published or modified.
+
+Before publishing, the command performs authenticated read preflights using both
+disposable keys. If either cannot complete, it exits nonzero with `INCOMPLETE`,
+states that no canary publication was attempted, and skips cleanup. This can mean
+missing or rejected authentication, a timeout, or another read/network failure;
+it is not a finding that the relay is unsuitable for ordinary Acorn use.
+
+The command then publishes a harmless synthetic addressable record, confirms owner
+readback, and checks that another authenticated key and an anonymous exact-ID
+query cannot retrieve it. It attempts an author-signed kind-5 deletion even if
+publication or a check fails, then checks for empty owner readback. The public
+deletion request can remain. This is not a guarantee of physical erasure.
+
+An additional expected-rejection check explicitly queries kind 39991 and the
+synthetic event ID without sending AUTH. It passes only when the relay responds
+with `CLOSED` and `auth-required:` for that subscription. An empty result,
+returned event, timeout, disconnect or unrelated rejection is a test failure,
+not a successful access-denial result.
+
+Any failed, timed-out or incomplete check (including cleanup) exits nonzero.
+After a publication attempt, cleanup remains conservative even if that operation
+fails: each operation uses a new connection, and a successful preflight cannot
+guarantee later authentication or publication success.
+On failed cleanup the printed synthetic event ID may remain on the relay;
+the disposable private key is not retained for retry. Never put real private
+information in this test. `--timeout` is per operation, not a total-run limit.
+
+This smoke test is not full relay suitability certification and does not enable
+protected wallet records. Continue testing normal OakGate flows separately;
+production kind-37375 enforcement remains a separate rollout decision.
