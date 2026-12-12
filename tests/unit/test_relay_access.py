@@ -1,0 +1,175 @@
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from aiohttp import web
+from stroma import Event, Keys, RelayAuthenticationError, RelayAuthorizationError
+
+from acorn.acorn import Acorn
+from acorn import acorn as module
+from acorn.relay_access import auth_relays, options, pool, ScopedPool
+from acorn.record_copy import inventory
+
+
+def wallet(relay='wss://home.example', **kwargs):
+    return Acorn(nsec=Keys().private_key_bech32(), home_relay=relay,
+                 relays=[relay], **kwargs)
+
+
+def test_opt_in_policy_and_normalization(monkeypatch):
+    monkeypatch.delenv('ACORN_RELAY_AUTH_RELAYS', raising=False)
+    w = wallet()
+    assert options(w, w.home_relay) == {}
+    monkeypatch.setenv('ACORN_RELAY_AUTH_RELAYS', 'wss://HOME.example:443/')
+    w = wallet()
+    assert options(w, w.home_relay)['require_auth']
+    assert options(w, 'wss://other.example') == {}
+    assert options(w, 'wss://home.example.evil') == {}
+    assert options(w, 'ws://home.example') == {}
+    assert options(w, 'wss://home.example/private') == {}
+    assert options(wallet(relay_auth_relays=[]), w.home_relay) == {}
+    assert auth_relays('["wss://home.example/"]') == frozenset(['wss://home.example'])
+
+
+@pytest.mark.parametrize('value', [['https://home.example'], ['wss://u:p@home.example'],
+                                  ['wss://home.example/#x'], ['wss://home.example/?token=x'],
+                                  [None], 12])
+def test_invalid_policy_fails_closed(value):
+    with pytest.raises(ValueError):
+        auth_relays(value)
+
+
+@pytest.mark.asyncio
+async def test_mixed_routes_never_authenticate_public_relay():
+    w = wallet(relay_auth_relays=['wss://home.example'])
+    calls = []
+    class Pool:
+        def __init__(self, routes, **kw):
+            calls.append((routes, kw))
+        async def query(self, filters, **kw): return []
+        def end(self): pass
+    async with pool(w, [w.home_relay, 'wss://external.example'], Pool) as p:
+        assert isinstance(p, ScopedPool)
+        assert await p.query({}) == []
+    assert calls[0][0] == [w.home_relay]
+    assert await calls[0][1]['signer'].get_public_key() == w.pubkey_hex
+    assert calls[1] == (['wss://external.example'], {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [RelayAuthenticationError, RelayAuthorizationError])
+async def test_mixed_queries_preserve_denials(error):
+    a = type('Pool', (), {'query': AsyncMock(side_effect=error('denied'))})()
+    b = type('Pool', (), {'query': AsyncMock(return_value=[])})()
+    with pytest.raises(error):
+        await ScopedPool([a, b]).query({})
+
+
+@pytest.mark.asyncio
+async def test_denial_is_not_empty_records_or_bootstrap(monkeypatch):
+    w = wallet()
+    class Pool:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def query(self, *args, **kw): raise RelayAuthorizationError('denied')
+    monkeypatch.setattr(w, '_client_pool', lambda *args, **kw: Pool())
+    monkeypatch.setattr(w, '_bounded_pool', lambda *args, **kw: Pool())
+    w.create_instance = AsyncMock()
+    for action in [w.get_user_records, w.get_user_records_page,
+                   lambda: w.get_user_record(label='health/test'),
+                   lambda: w.load_data(force_profile_creation=True)]:
+        with pytest.raises(RelayAuthorizationError):
+            await action()
+    w.create_instance.assert_not_awaited()
+
+
+def test_no_unsigned_fallback_for_old_adapter(monkeypatch):
+    w = wallet(relay_auth_relays=['wss://home.example'])
+    monkeypatch.setattr(module, 'ClientPool', lambda relays: object())
+    with pytest.raises(TypeError):
+        w._bounded_pool([w.home_relay])
+
+
+@pytest.mark.asyncio
+async def test_authenticated_record_lifecycle_copy_inventory_and_wallet_load():
+    stored = {}
+    seen = []
+    async def relay(request):
+        import secrets
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        challenge = secrets.token_hex(16)
+        await ws.send_json(['AUTH', challenge])
+        author = None
+        async for message in ws:
+            frame = json.loads(message.data)
+            if frame[0] == 'AUTH':
+                proof = Event.load(frame[1], validate=True)
+                assert frame[1]['tags'] == [['relay', url], ['challenge', challenge]]
+                assert proof.kind == 22242
+                author = proof.pub_key
+                seen.append(author)
+                await ws.send_json(['OK', proof.id, True, ''])
+            elif frame[0] == 'REQ':
+                assert author is not None
+                candidates = {}
+                for f in frame[2:]:
+                    values = [e for e in stored.values() if e.pub_key == author
+                              and e.kind in f.get('kinds', [e.kind])
+                              and e.pub_key in f.get('authors', [e.pub_key])
+                              and e.id in f.get('ids', [e.id])
+                              and int(e.created_at) <= f.get('until', 10**12)
+                              and ('#d' not in f or any(t[0]=='d' and t[1] in f['#d'] for t in e.tags))]
+                    values.sort(key=lambda e: (-int(e.created_at), e.id))
+                    candidates.update({e.id:e for e in values[:f.get('limit',1000)]})
+                for e in candidates.values():
+                    await ws.send_json(['EVENT', frame[1], e.data()])
+                await ws.send_json(['EOSE', frame[1]])
+            elif frame[0] == 'EVENT':
+                e = Event.load(frame[1], validate=True)
+                assert e.pub_key == author
+                if e.kind == 5:
+                    for tag in e.tags:
+                        if tag[0] == 'e' and tag[1] in stored and stored[tag[1]].pub_key == author:
+                            stored.pop(tag[1])
+                else:
+                    for ident, old in list(stored.items()):
+                        if old.pub_key == author and old.kind == e.kind and old.data()['tags'] == e.data()['tags']:
+                            stored.pop(ident)
+                    stored[e.id] = e
+                await ws.send_json(['OK', e.id, True, ''])
+            elif frame[0] == 'CLOSE':
+                await ws.close()
+        return ws
+    app = web.Application()
+    app.router.add_get('/', relay)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0)
+    await site.start()
+    url = f'ws://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/'
+    first, second = [wallet(url, relay_auth_relays=[url]) for _ in range(2)]
+    try:
+        def record(value):
+            return json.dumps({'tag':['health/test'], 'type':'generic', 'payload':value})
+        await first.set_wallet_info('health/test', record('original'), verify=True)
+        await second.set_wallet_info('health/test', record('other owner'), verify=True)
+        results = await asyncio.gather(first.get_user_record(label='health/test'),
+                                       second.get_user_record(label='health/test'))
+        assert [r['payload'] for r in results] == ['original', 'other owner']
+        assert len((await first.get_user_records_page())['records']) == 1
+        await first.set_wallet_info('health/test', record('edited'), verify=True)
+        assert (await first.get_user_record(label='health/test'))['payload'] == 'edited'
+        assert all(e.pub_key == first.pubkey_hex for e in (await inventory(first)).values())
+        assert all(e.pub_key == second.pubkey_hex for e in (await inventory(second)).values())
+        await first.set_wallet_info('wallet', '[]', verify=True)
+        first._load_proofs = AsyncMock()  # This test never touches a mint or real funds.
+        await first.load_data()
+        first._load_proofs.assert_awaited_once()
+        await first.delete_record('health/test')
+        assert await first.get_user_record(label='health/test') is None
+        assert (await second.get_user_record(label='health/test'))['payload'] == 'other owner'
+        assert {first.pubkey_hex, second.pubkey_hex} == set(seen)
+    finally:
+        await runner.cleanup()

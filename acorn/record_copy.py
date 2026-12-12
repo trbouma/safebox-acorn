@@ -13,6 +13,7 @@ from cryptography.exceptions import InvalidTag
 from stroma import ClientPool, NIP44Encrypt, Keys, BlossomPool, BlossomError
 
 from acorn.acorn import INTERNAL_RECORD_LABELS
+from acorn.relay_access import pool as wallet_relay_pool, ACCESS_ERRORS
 from acorn.models import SafeboxRecord, WalletConfig, EncryptionParms
 from acorn.func_utils import recover_nsec_from_seed, encrypt_bytes, decrypt_bytes
 
@@ -26,6 +27,8 @@ class CopyFailure(ValueError):
 
 
 def safe_failure(exc):
+    if isinstance(exc, ACCESS_ERRORS):
+        return "Relay access denied or authentication failed; check the relay access policy"
     if isinstance(exc, BlossomError) and exc.outcomes:
         return pool_failures(exc.outcomes)
     code = getattr(exc, "status_code", None)
@@ -100,7 +103,7 @@ def endpoint(value: str, schemes: tuple[str, ...]) -> str:
 
 async def inventory(wallet, *, limit=10000):
     """Fail closed on relay failure/saturation, without load_data side effects."""
-    async with ClientPool([wallet.home_relay]) as client:
+    async with wallet_relay_pool(wallet, [wallet.home_relay], ClientPool) as client:
         events = await asyncio.wait_for(client.query([{
             "authors": [wallet.pubkey_hex], "kinds": [37375], "limit": limit,
         }]), timeout=30)

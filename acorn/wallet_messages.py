@@ -3,6 +3,7 @@ import asyncio
 import json
 from stroma import BasicKeySigner, ClientPool, Event, GiftWrap, Keys
 from acorn.safebox_discovery import resolve_safebox_address, normalize_safebox_address, WALLET_MESSAGE
+from acorn.relay_access import pool as wallet_relay_pool, ACCESS_ERRORS
 
 
 async def resolve_wallet_message(address):
@@ -54,8 +55,10 @@ async def send_wallet_message(wallet, recipient, message, *, relays=None, sender
     event = Event(kind=14, content=content, pub_key=wallet.pubkey_hex, tags=[['p', pubkey]])
     outer, _ = await wrapper.wrap(event, to_pub_k=pubkey)
     try:
-        async with ClientPool(routes) as client:
+        async with wallet_relay_pool(wallet, routes, ClientPool) as client:
             await client.publish(outer)
+    except ACCESS_ERRORS:
+        raise
     except Exception:
         raise RuntimeError('Delivery could not be confirmed. The message may have reached a relay; do not automatically resend.') from None
     return {'event_id': outer.id, 'recipient': pubkey, 'status': 'published'}

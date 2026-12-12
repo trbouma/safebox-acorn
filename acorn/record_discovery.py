@@ -65,8 +65,8 @@ def decode(wallet, events):
 
 
 async def query(wallet, filters, relay):
-    from .acorn import _bounded_client_pool, _bounded_client_query
-    async with _bounded_client_pool([relay]) as client:
+    from .acorn import _bounded_client_query
+    async with wallet._bounded_pool([relay]) as client:
         return await _bounded_client_query(client, [filters])
 
 

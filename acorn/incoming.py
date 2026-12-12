@@ -131,7 +131,9 @@ async def publish_event(wallet, relay, event, *, private=False):
         return aiohttp.ClientSession(connector=connector, trace_configs=[trace],
                                      trust_env=False, **kwargs)
 
-    client = RelayClient(relay, timeout=8, session_factory=session_factory, max_msg_size=262144)
+    from acorn.relay_access import options
+    client = RelayClient(relay, timeout=8, session_factory=session_factory,
+                         max_msg_size=262144, **options(wallet, relay))
     signed = validate_event(wallet, event, kind)
 
     async def readable():

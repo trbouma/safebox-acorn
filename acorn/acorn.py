@@ -12,6 +12,7 @@ import aioconsole
 import logging
 import httpx
 from acorn.mint_checks import checkstate, MintRateLimitedError
+from acorn.relay_access import auth_relays, pool as wallet_relay_pool, ACCESS_ERRORS
 import math
 from zoneinfo import ZoneInfo
 from datetime import timezone
@@ -615,9 +616,11 @@ class Acorn:
                     blossom_xfer_server: str | None = None,
                     blossom_servers: List[str] | None = None,
                     record_limit: int | None = None,
-                    service_context_npub: str | None = None) -> None:
+                    service_context_npub: str | None = None,
+                    relay_auth_relays: List[str] | None = None) -> None:
         
         self.max_proof_event_size = max_proof_event_size
+        self.relay_auth_relays = auth_relays(relay_auth_relays)
         self.record_limit = _positive_limit(
             RECORD_LIMIT if record_limit is None else record_limit,
             name="record_limit",
@@ -759,7 +762,7 @@ class Acorn:
             "authors": [pubkey],
             "kinds": [NIP17_INBOX_RELAYS_KIND],
         }]
-        async with ClientPool(relay_pool) as client:
+        async with self._client_pool(relay_pool) as client:
             events: List[Event] = await client.query(query_filter)
 
         candidates: List[Event] = []
@@ -840,7 +843,7 @@ class Acorn:
             tags=[["relay", relay] for relay in normalized_inbox_relays],
         )
         event.sign(self.privkey_hex)
-        async with ClientPool(destinations) as client:
+        async with self._client_pool(destinations) as client:
             client.publish(event)
             await asyncio.sleep(0.2)
         return {
@@ -908,7 +911,7 @@ class Acorn:
             "kinds": normalized_kinds,
         }]
 
-        async with ClientPool(source) as c:
+        async with self._client_pool(source) as c:
             events: List[Event] = await c.query(query_filter)
 
         seen_event_ids: set[str] = set()
@@ -920,12 +923,12 @@ class Acorn:
             seen_event_ids.add(event_id)
             unique_events.append(event)
 
-        async with ClientPool(target) as c:
+        async with self._client_pool(target) as c:
             for event in unique_events:
                 c.publish(event)
             await asyncio.sleep(0.3)
 
-        async with ClientPool(target) as c:
+        async with self._client_pool(target) as c:
             target_events: List[Event] = await c.query(query_filter)
         target_event_ids = {str(each.id) for each in target_events}
         missing_event_ids = [
@@ -969,7 +972,7 @@ class Acorn:
             "authors": [self.pubkey_hex],
             "kinds": sorted({int(each) for each in kinds}),
         }]
-        async with ClientPool(relays) as c:
+        async with self._client_pool(relays) as c:
             events: List[Event] = await c.query(query_filter)
 
         seen: set[str] = set()
@@ -1329,6 +1332,16 @@ class Acorn:
         await self.update_tags(update_tags)
         return "OK"
 
+    def _client_pool(self, relays, **kwargs):
+        return wallet_relay_pool(self, relays, ClientPool, **kwargs)
+
+    def _bounded_pool(self, relays):
+        if not getattr(self, 'relay_auth_relays', None):
+            return _bounded_client_pool(relays)
+        # Never fall back to an unsigned client when an adapter rejects AUTH.
+        return self._client_pool(relays, timeout=RELAY_QUERY_TIMEOUT_SECONDS,
+                                 error_min_con_fail=True)
+
     def __repr__(self):
         out_str = json.dumps(self.wallet_reserved_records)
 
@@ -1428,7 +1441,7 @@ class Acorn:
             raise RuntimeError("No relays configured for kind0 publish")
 
         profile_content = json.dumps(profile_payload)
-        async with ClientPool(write_relays) as c:
+        async with self._client_pool(write_relays) as c:
             n_msg = Event(
                 kind=0,
                 content=profile_content,
@@ -2034,7 +2047,7 @@ class Acorn:
             return
 
         url = relays[0]
-        c = ClientPool(url)
+        c = self._client_pool(url)
         asyncio.create_task(c.run())
    
         await c.wait_connect()
@@ -2077,7 +2090,7 @@ class Acorn:
                 self.logger.debug("op=listen_for_record_sub status=received event_id=%s", evt.id)
                 record_future.set_result(evt)
 
-        client = ClientPool(relays_to_use)
+        client = self._client_pool(relays_to_use)
 
         # Run client in background
         client_task = asyncio.create_task(client.run())
@@ -2237,9 +2250,11 @@ class Acorn:
         )
         events = []
         try:
-            async with ClientPool(relays_to_use) as c:
+            async with self._client_pool(relays_to_use) as c:
                 events = await c.query(FILTER)
         except asyncio.CancelledError:
+            raise
+        except ACCESS_ERRORS:
             raise
         except Exception as exc:
             self.logger.warning(
@@ -2745,7 +2760,7 @@ class Acorn:
     # does a one off query to relay prints the events and exits
         json_obj = {}
         # print("are we here today", self.relays)
-        async with ClientPool([self.home_relay]+self.relays) as c:        
+        async with self._client_pool([self.home_relay]+self.relays) as c:
             events = await c.query(filter)
         try:    
             json_str = events[0].content
@@ -2822,7 +2837,7 @@ class Acorn:
     
     async def _async_store_event(self, event_content_str:str, event_kind: int, relays: List[str]):
 
-        async with ClientPool(relays) as c:
+        async with self._client_pool(relays) as c:
       
             self.logger.debug("op=store_event status=publish kind=%s", event_kind)
       
@@ -2851,7 +2866,7 @@ class Acorn:
     async def query_client_post(self, filter: List[dict]):
     # does a one off query to relay prints the events and exits
         posts = ""
-        async with ClientPool([self.home_relay]+self.relays) as c:
+        async with self._client_pool([self.home_relay]+self.relays) as c:
         # async with Client(relay) as c:
             events = await c.query(filter)
             
@@ -2887,7 +2902,7 @@ class Acorn:
         return f" {amount} {out_msg}"    
 
     async def delete_dms(self, tags):
-         async with ClientPool([self.home_relay]+self.relays) as c:
+         async with self._client_pool([self.home_relay]+self.relays) as c:
             self.logger.debug("op=delete_dms status=start")
             n_msg = Event(kind=Event.KIND_DELETE,
                         content="",
@@ -2926,7 +2941,7 @@ class Acorn:
         limit = max(1, min(int(limit), 100))
         relays, _ = await self._resolve_receive_relay_pool(self.pubkey_hex)
         relays = await self._require_reachable_transfer_relays(relays)
-        async with ClientPool(relays) as client:
+        async with self._client_pool(relays) as client:
             events = await asyncio.wait_for(client.query({
                 "kinds": [1059], "#p": [self.pubkey_hex], "limit": limit,
             }), timeout=15)
@@ -3004,7 +3019,7 @@ class Acorn:
                       tags=[["p", npub_hex]])
         wrapped, _ = await wrapper.wrap(inner, to_pub_k=npub_hex)
         try:
-            async with ClientPool(dm_relays) as client:
+            async with self._client_pool(dm_relays) as client:
                 await client.publish(wrapped)
         except Exception as exc:
             raise RuntimeError(
@@ -3045,7 +3060,7 @@ class Acorn:
         # relays = [self.home_relay]
         relays = dm_relays
 
-        async with ClientPool(relays) as c:
+        async with self._client_pool(relays) as c:
 
 
             send_evt = Event(content=message,
@@ -3079,7 +3094,7 @@ class Acorn:
         if not publish_relays:
             raise RuntimeError("No relays configured for kind1 publish")
 
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=Event.KIND_TEXT_NOTE,
                 content=text,
@@ -3129,7 +3144,7 @@ class Acorn:
         if not publish_relays:
             raise RuntimeError("No relays configured for event publish")
 
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=event_kind,
                 content=body,
@@ -3219,7 +3234,7 @@ class Acorn:
                     "ids": [target_id],
                 }]
                 try:
-                    async with ClientPool(lookup_relays) as c:
+                    async with self._client_pool(lookup_relays) as c:
                         lookup_events: List[Event] = await c.query(query_filter)
                     if lookup_events:
                         target_evt = lookup_events[0]
@@ -3258,7 +3273,7 @@ class Acorn:
         if not publish_relays:
             raise RuntimeError("No relays configured for reply publish")
 
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=Event.KIND_TEXT_NOTE,
                 content=reply_content,
@@ -3316,7 +3331,7 @@ class Acorn:
                     "ids": [target_id],
                 }]
                 try:
-                    async with ClientPool(lookup_relays) as c:
+                    async with self._client_pool(lookup_relays) as c:
                         lookup_events: List[Event] = await c.query(query_filter)
                     if lookup_events:
                         target_evt = lookup_events[0]
@@ -3364,7 +3379,7 @@ class Acorn:
             raise RuntimeError("No relays configured for reaction publish")
 
         reaction_content = "❤️" if content is None else str(content)
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=7,
                 content=reaction_content,
@@ -3425,7 +3440,7 @@ class Acorn:
         if not publish_relays:
             raise RuntimeError("No relays configured for external reaction publish")
 
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=17,
                 content=reaction_content,
@@ -3509,7 +3524,7 @@ class Acorn:
             raise RuntimeError("No relays configured for delete request publish")
 
         delete_reason = str(reason or "").strip()
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=Event.KIND_DELETE,
                 content=delete_reason,
@@ -3609,7 +3624,7 @@ class Acorn:
         n_msg.sign(self.privkey_hex)
         event_id = str(n_msg.id)
 
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
             c.publish(n_msg)
             await asyncio.sleep(0.2)
 
@@ -3625,7 +3640,7 @@ class Acorn:
             last_error = None
             while monotonic() < deadline:
                 try:
-                    async with ClientPool([self.home_relay]) as c:
+                    async with self._client_pool([self.home_relay]) as c:
                         readback = await c.query(verify_filter)
                     observed = any(
                         str(event.id) == event_id for event in readback
@@ -3634,7 +3649,7 @@ class Acorn:
                         break
                     # Retry the same signed event. Its ID is unchanged, so this
                     # is idempotent even when the first publish was accepted.
-                    async with ClientPool([self.home_relay]) as c:
+                    async with self._client_pool([self.home_relay]) as c:
                         c.publish(n_msg)
                 except Exception as exc:
                     last_error = exc
@@ -3700,7 +3715,7 @@ class Acorn:
             
         }]
 
-        async with ClientPool([self.home_relay]) as c:  
+        async with self._client_pool([self.home_relay]) as c:
             events = await c.query(filter) 
             for each in events:
                 decrypt_content = my_enc.decrypt(each.content, self.pubkey_hex)
@@ -3798,7 +3813,7 @@ class Acorn:
         event.sign(self.privkey_hex)
         event_id = str(event.id)
 
-        async with ClientPool([self.home_relay]) as client:
+        async with self._client_pool([self.home_relay]) as client:
             client.publish(event)
             await asyncio.sleep(0.2)
 
@@ -3814,12 +3829,12 @@ class Acorn:
             last_error = None
             while monotonic() < deadline:
                 try:
-                    async with ClientPool([self.home_relay]) as client:
+                    async with self._client_pool([self.home_relay]) as client:
                         readback = await client.query(verify_filter)
                     observed = any(str(each.id) == event_id for each in readback)
                     if observed:
                         break
-                    async with ClientPool([self.home_relay]) as client:
+                    async with self._client_pool([self.home_relay]) as client:
                         client.publish(event)
                 except Exception as exc:
                     last_error = exc
@@ -3881,7 +3896,7 @@ class Acorn:
             "authors": [self.pubkey_hex],
             "kinds": [Event.KIND_DELETE],
         }]
-        async with ClientPool([self.home_relay]) as client:
+        async with self._client_pool([self.home_relay]) as client:
             events = await client.query(proof_filter)
             deletion_events = await client.query(deletion_filter)
 
@@ -4225,7 +4240,7 @@ class Acorn:
             expiration=expiration,
         )
         try:
-            async with ClientPool(transfer_relays) as client:
+            async with self._client_pool(transfer_relays) as client:
                 client.publish(outer_event)
                 await asyncio.sleep(0.2)
         except Exception as exc:
@@ -4464,7 +4479,7 @@ class Acorn:
             to_pub_k=prepared["recipient_pubkey"],
         )
         try:
-            async with ClientPool(prepared["relays"]) as client:
+            async with self._client_pool(prepared["relays"]) as client:
                 client.publish(outer_event)
                 await asyncio.sleep(0.2)
         except Exception as exc:
@@ -4576,7 +4591,7 @@ class Acorn:
             "authors": [self.pubkey_hex],
             "kinds": [CLEAR_HISTORY_KIND],
         }]
-        async with ClientPool([self.home_relay]) as client:
+        async with self._client_pool([self.home_relay]) as client:
             events = await client.query(history_filter)
 
         decryptor = NIP44Encrypt(self.k)
@@ -4621,7 +4636,7 @@ class Acorn:
         my_enc = NIP44Encrypt(self.k)
         wallet_config_data_encrypt = my_enc.encrypt(wallet_config_data,to_pub_k=self.pubkey_hex) 
         write_relays = [self.home_relay]
-        async with ClientPool(write_relays) as c:
+        async with self._client_pool(write_relays) as c:
         # async with Client(relay) as c:
             n_msg = Event(kind=17375,
                         content=wallet_config_data_encrypt,
@@ -4652,7 +4667,7 @@ class Acorn:
             'authors': [self.pubkey_hex],
             'kinds': [17375] 
         }]
-        async with ClientPool([self.home_relay]) as c:       
+        async with self._client_pool([self.home_relay]) as c:
             
             events = await c.query(FILTER)
             
@@ -4793,7 +4808,7 @@ class Acorn:
                 label_name_hash,
                 record_kind,
             )
-            async with ClientPool(write_relays) as c:
+            async with self._client_pool(write_relays) as c:
                 try:
                     existing = await asyncio.wait_for(
                         c.query(existing_filter),
@@ -4813,7 +4828,7 @@ class Acorn:
 
         created_at = await self._record_timestamp_after(previous_timestamp, timestamp_deadline)
 
-        async with ClientPool(write_relays) as c:
+        async with self._client_pool(write_relays) as c:
             n_msg = Event(
                 kind=record_kind,
                 content=wallet_info_encrypt,
@@ -4846,7 +4861,7 @@ class Acorn:
                     if verification[relay]["canonical"]:
                         continue
                     try:
-                        async with ClientPool([relay]) as c:
+                        async with self._client_pool([relay]) as c:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
                                 break
@@ -4870,6 +4885,8 @@ class Acorn:
                         verification[relay]["error"] = (
                             "canonical readback query timed out"
                         )
+                    except ACCESS_ERRORS:
+                        raise
                     except Exception as exc:
                         verification[relay]["error"] = str(exc)
                 if all(
@@ -5282,7 +5299,7 @@ class Acorn:
             ["k", str(int(record_kind))],
         ]
         self.logger.debug("op=delete_record status=prepared kind=%s tags=%s", record_kind, len(tags))
-        async with ClientPool(delete_relays) as c:
+        async with self._client_pool(delete_relays) as c:
         
             n_msg = Event(kind=Event.KIND_DELETE,
                         content=f"Delete Acorn record {label_hash}",
@@ -5296,10 +5313,12 @@ class Acorn:
         hidden_on: List[str] = []
         for relay in delete_relays:
             try:
-                async with ClientPool([relay]) as c:
+                async with self._client_pool([relay]) as c:
                     remaining = await c.query(FILTER)
                 if not remaining:
                     hidden_on.append(relay)
+            except ACCESS_ERRORS:
+                raise
             except Exception:
                 continue
 
@@ -5367,7 +5386,7 @@ class Acorn:
         query_started = monotonic()
         
         relay_pool = self._record_relay_pool(relays)
-        async with _bounded_client_pool(relay_pool) as c:
+        async with self._bounded_pool(relay_pool) as c:
             events = await _bounded_client_query(c, filter)
 
             self.logger.debug(
@@ -5422,6 +5441,8 @@ class Acorn:
     async def _read_wallet_lock(self) -> dict:
         try:
             raw_value = await self.get_wallet_info(label=WALLET_LOCK_LABEL)
+        except ACCESS_ERRORS:
+            raise
         except (RuntimeError, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError, httpx.HTTPError) as exc:
             raise RuntimeError(f"Unable to read wallet lock: {exc}") from exc
         return self._parse_wallet_lock(raw_value)
@@ -5997,7 +6018,7 @@ class Acorn:
             "kinds": [0],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -6262,7 +6283,7 @@ class Acorn:
             payload.update(fee_payer="sender", recipient_amount=int(amount),
                            receiver_fee=int(fee_quote["receiver_fee"]))
 
-        async with ClientPool(transfer_relays) as c:
+        async with self._client_pool(transfer_relays) as c:
             if direct:
                 my_enc = NIP44Encrypt(self.k)
                 encrypted_payload = my_enc.encrypt(json.dumps(payload), to_pub_k=recipient_pubkey)
@@ -7708,7 +7729,7 @@ class Acorn:
 
         query_pages: List[Dict[str, Any]] = []
         seen_events: Dict[str, Event] = {}
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             if target_event_id:
                 query_pages.append(dict(query_filter[0]))
                 events: List[Event] = await c.query(query_filter)
@@ -7989,7 +8010,7 @@ class Acorn:
         pagination_exhausted = True
         pagination_snapshot = int(time())
         seen_events: Dict[str, Event] = {}
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             if target_event_id:
                 query_pages.append(dict(query_filter[0]))
                 events: List[Event] = await c.query(query_filter)
@@ -8409,7 +8430,7 @@ class Acorn:
         if until is not None:
             query_filter["until"] = int(until)
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query([query_filter])
 
         events_sorted = sorted(events, key=self._event_timestamp, reverse=True)
@@ -8547,7 +8568,7 @@ class Acorn:
         index_info_encrypt = my_enc.encrypt(index_info,to_pub_k=self.pubkey_hex)
     
 
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
         # async with Client(relay) as c:
             n_msg = Event(kind=17375,
                         content=index_info_encrypt,
@@ -8590,7 +8611,7 @@ class Acorn:
         my_enc = NIP44Encrypt(self.k)
         
         event_select = None
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
         # async with Client(relay) as c:
             
             events = await c.query(filter)
@@ -10611,7 +10632,7 @@ class Acorn:
                 n_msg.sign(self.privkey_hex)
                 published_events.append(n_msg)
 
-            async with ClientPool(write_relays) as c:
+            async with self._client_pool(write_relays) as c:
                 for n_msg, payload in zip(published_events, records_to_write):
                     self.logger.debug(
                         "op=add_proofs_obj status=published event_id=%s kind=%s payload_bytes=%s encrypted_content_bytes=%s",
@@ -10644,7 +10665,7 @@ class Acorn:
                     if verification[relay]["readable"]:
                         continue
                     try:
-                        async with ClientPool([relay]) as c:
+                        async with self._client_pool([relay]) as c:
                             observed = await c.query(verify_filter)
                         observed_ids = {str(event.id) for event in observed}
                         missing = [
@@ -10667,7 +10688,7 @@ class Acorn:
                     if state["readable"]:
                         continue
                     try:
-                        async with ClientPool([relay]) as c:
+                        async with self._client_pool([relay]) as c:
                             for event in published_events:
                                 if str(event.id) in state["missing_event_ids"]:
                                     c.publish(event)
@@ -10717,7 +10738,7 @@ class Acorn:
                 'kinds': [7375]
             }]
             old_proof_event_ids: List[str] = []
-            async with ClientPool([self.home_relay]) as c:
+            async with self._client_pool([self.home_relay]) as c:
                 existing_events = await c.query(old_filter)
                 old_proof_event_ids = [event.id for event in existing_events]
 
@@ -10822,7 +10843,7 @@ class Acorn:
             write_relays = [self.home_relay]
 
 
-        async with ClientPool(write_relays) as c:
+        async with self._client_pool(write_relays) as c:
             
             #FIXME kind
             n_msg = Event(kind=7375,
@@ -10857,7 +10878,7 @@ class Acorn:
         my_enc = NIP44Encrypt(self.k)
         payload_encrypt = my_enc.encrypt(text,to_pub_k=self.pubkey_hex)
         
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
         # async with Client(relay) as c:
         #FIXME KIND
             n_msg = Event(kind=7375,
@@ -10882,7 +10903,7 @@ class Acorn:
     # does a query for record events, does not decrypt
         exists = False
        
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
             record_events =[]
             my_enc = NIP44Encrypt(self.k)
             # get reserved records  
@@ -10943,7 +10964,7 @@ class Acorn:
         proofs = ""
         self.proofs = []
         self.proof_event_ids = []
-        client = _bounded_client_pool([self.home_relay])
+        client = self._bounded_pool([self.home_relay])
         try:
             async with client as c:
             # async with Client(relay) as c:
@@ -13095,7 +13116,7 @@ class Acorn:
                 }]
   
 
-        async with ClientPool([self.home_relay]) as c:  
+        async with self._client_pool([self.home_relay]) as c:
             events = await c.query(FILTER) 
         
         self.logger.debug("op=delete_kind_events status=events_found count=%s kind=%s", len(events), record_kind)
@@ -13112,7 +13133,7 @@ class Acorn:
         
         try:
 
-            async with ClientPool([self.home_relay]) as c:
+            async with self._client_pool([self.home_relay]) as c:
             
                 n_msg = Event(kind=Event.KIND_DELETE,
                             content="",
@@ -13151,7 +13172,7 @@ class Acorn:
             self.logger.debug("op=delete_proof_events status=prepared tags=%s", len(tags))
             # print(f"tags for proof events to delete {tags}")
             
-            async with ClientPool([self.home_relay]) as c:
+            async with self._client_pool([self.home_relay]) as c:
             
                 n_msg = Event(kind=Event.KIND_DELETE,
                             content="",
@@ -13180,7 +13201,7 @@ class Acorn:
         tags.append(["k", str(record_kind)])
         self.logger.debug(f"deleting {len(event_ids)} events for kind {record_kind}")
 
-        async with ClientPool([self.home_relay]) as c:
+        async with self._client_pool([self.home_relay]) as c:
             n_msg = Event(
                 kind=Event.KIND_DELETE,
                 content="",
@@ -13201,7 +13222,7 @@ class Acorn:
             deadline = monotonic() + max(0.5, float(verify_timeout))
             observed = False
             while monotonic() < deadline:
-                async with ClientPool([self.home_relay]) as c:
+                async with self._client_pool([self.home_relay]) as c:
                     readback = await c.query(verify_filter)
                     observed = any(str(event.id) == str(n_msg.id) for event in readback)
                     if not observed:
@@ -15584,7 +15605,7 @@ class Acorn:
         last_invoice_error: str | None = None
         query_relays = relays if relays else (await self.get_public_relays()) or self._build_discovery_relays()
         # print("are we here today", self.relays)
-        async with ClientPool(query_relays) as c:        
+        async with self._client_pool(query_relays) as c:
             events = await c.query(filter)
         try:
             event = events[0]  
@@ -15667,7 +15688,7 @@ class Acorn:
                 if normalized_hint not in profile_relays:
                     profile_relays = [normalized_hint] + profile_relays
 
-            async with ClientPool(profile_relays) as c:
+            async with self._client_pool(profile_relays) as c:
                 events_profile = await c.query(profile_filter)
             lnaddress = None
             try:
@@ -15758,7 +15779,7 @@ class Acorn:
         skipped_invoice_requests = 0
         last_invoice_error: str | None = None
         query_relays = self._build_discovery_relays()
-        async with ClientPool(query_relays) as c:        
+        async with self._client_pool(query_relays) as c:
             events_profile = await c.query(filter)
             lnaddress = None
             try:
@@ -15919,7 +15940,7 @@ class Acorn:
 
 
         # create the client and start it running
-        c = ClientPool(url,
+        c = self._client_pool(url,
                     on_connect=on_connect,
                     on_auth=on_auth,
                     on_eose=my_handler)
@@ -16062,7 +16083,7 @@ class Acorn:
 
 
         # create the client and start it running
-        c = ClientPool(url,
+        c = self._client_pool(url,
                     on_connect=on_connect,
                     on_auth=on_auth,
                     on_eose=my_handler)
@@ -16508,7 +16529,7 @@ class Acorn:
             'authors': pubhex_list_out,
             'kinds': [3]
         }]
-        async with ClientPool(relays) as c:  
+        async with self._client_pool(relays) as c:
             events = await c.query(FILTER)
             if events:
                 for each in events:
@@ -16554,7 +16575,7 @@ class Acorn:
             'authors': root_hexes,
             'kinds': [3]
         }]
-        async with ClientPool(relays) as c:
+        async with self._client_pool(relays) as c:
             events = await c.query(filter_obj)
             if events:
                 for each in events:
@@ -16701,7 +16722,7 @@ class Acorn:
             self.logger.debug("op=get_wot_scores status=query_filter")
             each_event: Event
             try:
-                async with ClientPool(clients=[each_wot_relay],timeout=3) as c:  
+                async with self._client_pool([each_wot_relay],timeout=3) as c:
                     events = await c.query(FILTER)
                     if events:
                         self.logger.debug("op=get_wot_scores status=events count=%s", len(events))
@@ -16738,7 +16759,7 @@ class Acorn:
 
         # print(f"FILTER {FILTER} with relays: {relays}")
         each: Event
-        async with ClientPool(relays) as c:  
+        async with self._client_pool(relays) as c:
             events = await c.query(FILTER)
             if events:
                 # print(f"total events: {len(events)}")
@@ -16767,7 +16788,7 @@ class Acorn:
                 'kinds': [0]
                 }]
         
-        async with ClientPool(relays) as c:  
+        async with self._client_pool(relays) as c:
                     event: Event
                     events = await c.query(FILTER)
                     if events:
@@ -16864,7 +16885,7 @@ class Acorn:
         candidates = self._normalize_relays(relays)
 
         async def probe(relay: str) -> str | None:
-            client = ClientPool([relay])
+            client = self._client_pool([relay])
             try:
                 async with asyncio.timeout(TRANSFER_RELAY_TIMEOUT_SECONDS):
                     async with client:
@@ -16918,7 +16939,7 @@ class Acorn:
             "authors": [self.pubkey_hex],
             "kinds": [3],
         }]
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
         if not events:
             return None
@@ -16934,7 +16955,7 @@ class Acorn:
         if not publish_relays:
             raise RuntimeError("No relays configured for contact list publish")
 
-        async with ClientPool(publish_relays) as c:
+        async with self._client_pool(publish_relays) as c:
             n_msg = Event(
                 kind=3,
                 content="",
@@ -17068,7 +17089,7 @@ class Acorn:
             "kinds": [3],
             "#p": [target_pubhex],
         }]
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             candidate_events: List[Event] = await c.query(candidate_filter)
 
         if not candidate_events:
@@ -17114,7 +17135,7 @@ class Acorn:
             "kinds": [3],
             "authors": candidate_authors,
         }]
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             latest_events: List[Event] = await c.query(latest_filter)
 
         latest_by_author: Dict[str, Event] = {}
@@ -17189,7 +17210,7 @@ class Acorn:
             "kinds": [1],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -17247,7 +17268,7 @@ class Acorn:
         if not relay_pool:
             raise ValueError("No relays available for query")
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query([{"limit": 1, "ids": [target_event_id]}])
 
         if not events:
@@ -17298,7 +17319,7 @@ class Acorn:
             "kinds": [0],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -17406,7 +17427,7 @@ class Acorn:
             "authors": [pubhex],
             "kinds": [1],
         }]
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -17462,7 +17483,7 @@ class Acorn:
             "kinds": [1],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -17526,7 +17547,7 @@ class Acorn:
             "#e": [target_event_id],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:
@@ -17680,7 +17701,7 @@ class Acorn:
             "#e": [target_event_id],
         }]
 
-        async with ClientPool(relay_pool) as c:
+        async with self._client_pool(relay_pool) as c:
             events: List[Event] = await c.query(query_filter)
 
         if not events:

@@ -76,6 +76,10 @@ write because a read failed.
 
 ## Internal-record boundary
 
+For relays enforcing author-restricted reads, see [optional relay authentication](relay-authentication.md).
+An `authors` filter is not authentication. Access denials must be surfaced as
+unavailable, not interpreted as missing records.
+
 Both APIs enforce the current Acorn public key and kind 37375, validate event
 signatures, exclude known internal lookup tags and the wallet's configured name,
 and examine the decrypted record label. Reserved labels, internal `__acorn_`

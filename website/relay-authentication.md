@@ -1,0 +1,103 @@
+# Optional authenticated relay access
+
+Acorn can use Stroma's NIP-42 client support for explicitly selected relay URLs.
+Authentication is **off by default**. This changes neither record encryption nor
+relay access policy. It does not enable Spurline enforcement.
+
+## Configuration
+
+Applications may pass an operator-controlled list at construction:
+
+```python
+wallet = Acorn(
+    nsec=existing_nsec,
+    home_relay="wss://private.example/",
+    relay_auth_relays=["wss://private.example/"],
+)
+```
+
+Alternatively, set the deployment environment variable (comma-separated URLs or
+a JSON list). This applies to newly constructed CLI, web and worker Acorns:
+
+```sh
+ACORN_RELAY_AUTH_RELAYS=wss://private.example/ poetry run acorn get_user_records --labels
+```
+
+An explicit constructor list overrides the environment; `[]` disables AUTH for
+that object. Policy is loaded before wallet retrieval and is not taken from
+relay-backed records, user-supplied QR codes, payment requests or recipient tags.
+No wallet key is added to configuration beyond the existing Acorn custody model.
+
+Matching uses scheme, host, port and path, with normalized host case, default
+ports and root trailing slash. Different paths and ws/wss are distinct. No
+wildcard matching, discovery-based trust expansion, credentials, query strings
+or fragments are supported. List every approved endpoint explicitly.
+
+Selected relays use the active wallet's signer with `require_auth=True` on each
+query/publication connection. The relay must issue its challenge immediately;
+missing AUTH support fails within the operation deadline. Do not set this for a
+current unauthenticated deployment merely to prepare for a future release.
+
+Other destinations retain unsigned connection access (published events remain
+signed as before). Mixed private/public route sets use separate pools so the
+private AUTH signer is not disclosed to an unrelated relay. The key is chosen
+from the current Acorn object on each operation, including after key changes;
+there is no global signer or connection-authentication cache.
+
+## Covered paths and errors
+
+Wallet relay-pool operations use a shared policy-aware helper, including wallet
+configuration, proof reads, exact records, paginated discovery, publication and
+readback, record deletion, replication and payment journals. Record-copy
+inventory uses each source/destination Acorn's own signer. Direct incoming-payment
+relay operations and wallet-message publication use the same destination policy.
+Public-only utilities without a wallet identity remain unauthenticated.
+
+`RelayAuthenticationError` and `RelayAuthorizationError` originate in Stroma.
+Record listing and direct retrieval must not treat these as an empty wallet.
+Readback and lock acquisition preserve access denials; bootstrap must not create
+a replacement wallet because authentication failed. Copy diagnostics identify
+access failures without displaying secrets. Higher-level payment workflows may
+retain their existing pending/error reporting: no access failure authorizes a
+new mint swap, payment or automatic resend.
+
+Mixed-pool queries preserve any access denial, even if a public relay returns
+an empty result. Other transport errors retain best-effort merging. Publication
+retains the existing any-relay acknowledgement semantics; a returned success is
+not confirmation of every destination. Record verification must still establish
+readback on the required relays. Ambiguous writes require reconciliation.
+
+Legacy long-lived listener APIs remain outside Stroma's subscription support.
+This feature covers operation-scoped queries/publications, including worker
+polling; it does not revive the legacy `subscribe()`/`on_auth` listener interface.
+
+## OakGate compatibility gate
+
+OakGate continues to construct Acorn through its existing custody adapter. It
+does not sign AUTH itself or gain new direct private-key operations. Its process
+can supply the environment policy above after upgrading its Acorn/Stroma
+dependencies. All relevant worker processes need the same explicit policy.
+
+The development validation uses the candidate checkouts without changing
+OakGate's installed packages or deployment lock:
+
+```sh
+# Run from the OakGate repository. Adapt checkout locations if necessary.
+PYTHONPATH=../safebox-acorn:../stroma/src poetry run pytest \
+  tests/test_acorn_relay_auth.py tests/test_acorn_boundary.py
+```
+
+The focused adapter test uses real Acorn encryption and signer-aware transport
+with a simulated network boundary. Acorn additionally tests a disposable local
+NIP-42 relay, including encrypted record create/read/edit/delete, configuration
+loading, copy inventory and two-wallet isolation. No real mint funds are used.
+Full record-copy attachments, deployed worker recovery and funded payment flows
+still require staged integration checks before relay enforcement.
+
+Acorn's tested Stroma lock revision is
+`93f9562e7c3777aad465c4c6d71d69af066319f1`. A source checkout does not upgrade
+OakGate's dependencies automatically. Publish the Acorn change, update the tested
+consumer locks, then run a canary. Keep Spurline unchanged until those checks pass.
+
+Private-network hosting and restricted reads reduce ciphertext exposure; they
+do not make NIP-44 or NIP-42 post-quantum secure, nor revoke previously copied data.
