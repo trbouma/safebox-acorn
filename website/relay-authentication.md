@@ -150,3 +150,46 @@ consumer locks, then run a canary. Keep Spurline unchanged until those checks pa
 
 Private-network hosting and restricted reads reduce ciphertext exposure; they
 do not make NIP-44 or NIP-42 post-quantum secure, nor revoke previously copied data.
+
+## Disposable personal-record protection test
+
+Run from the safebox-acorn checkout:
+
+```sh
+poetry run pytest tests/unit/test_personal_record_protection.py -v
+```
+
+This test generates disposable keys and starts an in-memory WebSocket relay
+harness bound to loopback on an ephemeral port. It enforces author-only reads
+for **37375 and 37376** and exercises real Acorn record APIs and Stroma NIP-42
+authentication. It does not need a wallet config, funded wallet, mint, external
+relay, or configured Blossom server.
+
+Coverage includes:
+
+- Encrypted personal-record creation, listing, owner retrieval and editing.
+- Automatic catalog use, explicit rebuild and encrypted kind-37376 readback.
+- Reopening records and attachments in a fresh Acorn context with the same key.
+- Anonymous kind-query rejection, anonymous exact-ID isolation and isolation
+  from another authenticated key for both kinds.
+- Authentication failures propagated by record, catalog and attachment reads,
+  rather than interpreted as missing data.
+- Record deletion, empty catalog rebuild and catalog deletion.
+- No proof-kind queries or writes; published events are limited to 37375,
+  37376 and owner deletion requests (kind 5).
+
+Attachment transport uses an in-memory substitute. Acorn still performs the
+actual blob encryption, digest calculation, relay-backed key storage, integrity
+verification and decryption. This does **not** certify a real Blossom deployment.
+All test relay and blob storage is discarded at teardown, including on failure.
+
+These are disposable **record-only Acorn instances**, not fully bootstrapped
+wallets. The test deliberately avoids bootstrap, proof loading, balances and
+payment flows. Kind **7375/7380**, deployment settings and wallet files remain
+unchanged.
+
+This is client-side integration coverage, **not deployed Spurline certification**.
+Spurline's current configuration still accepts only kind 39991 as its protected
+canary. Do not set production protection to 37375/37376 on the strength of this
+test; a separately staged relay-policy change and deployed application/worker
+checks are still required.
