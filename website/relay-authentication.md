@@ -207,7 +207,16 @@ payment flows. Kind **7375/7380**, deployment settings and wallet files remain
 unchanged.
 
 This is client-side integration coverage, **not deployed Spurline certification**.
-Spurline's current configuration still accepts only kind 39991 as its protected
-canary. Do not set production protection to 37375/37376 on the strength of this
-test; a separately staged relay-policy change and deployed application/worker
-checks are still required.
+Spurline now permits explicit opt-in for 37375/37376 as well as 39991, with
+defaults unchanged and proof kinds excluded. The remote counterpart is:
+
+```sh
+poetry run acorn test-personal-records --relay wss://spurline.safebox.dev
+```
+
+See the [CLI reference](cli/commands.md#test-personal-records) for preflight,
+cleanup and failure behavior. It tests actual relay storage/access with
+disposable record-only Acorns but does not upload attachments or touch proofs.
+Upgrade all readers/workers before enabling the policy on an existing relay;
+this affects every author's records, not just the test identity. Deployed
+application, attachment and worker checks remain necessary.

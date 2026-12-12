@@ -13,6 +13,7 @@ live account to generate these help blocks.
 
 ## Index
 
+- [`acorn test-personal-records`](#test-personal-records)
 - [`acorn relay-policy`](#relay-policy)
 - [`acorn test-protected-relay`](#test-protected-relay)
 - [`acorn (global options)`](#global-options)
@@ -1352,6 +1353,45 @@ do not expose this as an arbitrary-URL server-side proxy.
 
 Unknown is a normal discovery result (exit status zero, `policy: "unknown"` in
 JSON), not a successful suitability check. Invalid arguments fail nonzero.
+
+## acorn test-personal-records { #test-personal-records }
+
+Opt-in remote personal-record test using newly generated, record-only Acorns.
+No initialized wallet is required, and no existing wallet is loaded.
+
+```text
+Usage: acorn test-personal-records [OPTIONS]
+
+Options:
+  --relay TEXT     Target enforcing kinds 37375 and 37376. [required]
+  --timeout FLOAT  Timeout per operation/phase, 1–120 seconds. [default: 20]
+  --yes            Confirm synthetic record/catalog writes without prompting.
+  --help           Show this message and exit.
+```
+
+```sh
+poetry run acorn test-personal-records --relay wss://spurline.safebox.dev
+```
+
+Requires advertised owner-only enforcement for **both** kinds and successful
+authenticated/anonymous rejection preflights before publishing anything. Unknown
+policy or failed preflight is incomplete, not success. Uses automatic home-relay
+authentication for real Acorn create/list/read/edit/delete and catalog APIs;
+strict authenticated probes verify isolation and cleanup. A fresh Acorn context
+must retrieve the edited record and the rebuilt catalog.
+
+Temporary keys stay in memory. The test prints only the disposable public owner
+and synthetic record label. It attempts deletion of its record and catalog even
+after a failed write, and exits nonzero on any failed or incomplete phase.
+Failed cleanup can leave harmless synthetic ciphertext; the temporary private
+key is not saved for later retry. Public kind-5 deletion requests may remain.
+Timeouts are per operation/phase, not a whole-test budget.
+
+No bootstrap, balances, proof queries, mint requests or attachment uploads are
+performed. **7375/7380 and existing wallets are untouched.** This does not test
+remote Blossom or production worker flows and is not full relay certification.
+Enabling protection on a deployed relay affects all its existing records in
+these kinds: upgrade clients/workers first and retain a rollback plan.
 
 ## acorn test-protected-relay { #test-protected-relay }
 

@@ -10,13 +10,13 @@ from stroma import BasicKeySigner, Event, Keys, RelayClient
 CANARY_KIND = 39991
 
 
-async def expect_auth_required(relay, event_id, timeout):
+async def expect_auth_required(relay, event_id, timeout, *, kind=CANARY_KIND):
     """Require an actual auth-required CLOSED frame, not a transport failure."""
     subscription = secrets.token_hex(16)
     async with asyncio.timeout(timeout):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.ws_connect(relay, max_msg_size=1024 * 1024) as ws:
-                await ws.send_json(['REQ', subscription, {'kinds': [CANARY_KIND], 'ids': [event_id]}])
+                await ws.send_json(['REQ', subscription, {'kinds': [kind], 'ids': [event_id]}])
                 while True:
                     message = await ws.receive()
                     if message.type != aiohttp.WSMsgType.TEXT:

@@ -570,7 +570,7 @@ def _format_proof_check(report: dict) -> str:
 @click.pass_context
 def cli(ctx, config_path, verbose):
     global file_path, config_directory, CONFIG_LOAD_ERROR, LOGGING_LEVEL
-    if ctx.invoked_subcommand in {'test-protected-relay', 'relay-policy'}:
+    if ctx.invoked_subcommand in {'test-protected-relay', 'test-personal-records', 'relay-policy'}:
         _configure_cli_logging(verbose)
         return  # Disposable keys only: do not load or harden wallet configuration.
     if config_path:
@@ -3316,6 +3316,31 @@ def relay_policy(relay, timeout, json_output):
         click.echo('No authentication sent; no policy or wallet settings changed.')
 
 
+@click.command('test-personal-records', help='Test remote protected personal records with disposable Acorns; no funds or existing wallet needed.')
+@click.option('--relay', required=True, help='Explicit ws:// or wss:// target enforcing kinds 37375 and 37376.')
+@click.option('--timeout', type=click.FloatRange(min=1, max=120), default=20, show_default=True,
+              help='Timeout per operation/phase in seconds.')
+@click.option('--yes', is_flag=True, help='Confirm synthetic record/catalog writes without prompting.')
+def test_personal_records(relay, timeout, yes):
+    from acorn.personal_record_test import run_personal_records
+    from acorn.protected_relay_test import validate_relay
+    try:
+        validate_relay(relay)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint='--relay') from None
+    click.echo(f'Target: {relay}\nCreates disposable personal records (37375), catalog (37376) and deletion requests (5).')
+    click.echo('No existing wallet or funds are used. No attachments are uploaded. Failed cleanup may leave synthetic records; temporary keys are not saved.')
+    if not yes:
+        click.confirm('Run this test against the target relay?', abort=True)
+    try:
+        asyncio.run(run_personal_records(relay, timeout=timeout, report=click.echo))
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from None
+    except Exception as exc:
+        raise click.ClickException(f'Personal-record test incomplete ({type(exc).__name__})') from None
+
+
+cli.add_command(test_personal_records)
 cli.add_command(relay_policy)
 cli.add_command(test_protected_relay)
 cli.add_command(records)
