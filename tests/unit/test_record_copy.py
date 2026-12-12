@@ -78,7 +78,8 @@ def wallets(monkeypatch):
         return event
 
     class Pool:
-        def __init__(self, relays): pass
+        def __init__(self, relays, *, signer, require_auth):
+            assert signer is not None and require_auth is False
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
         async def query(self, filters): return stored[filters[0]["authors"][0]]
@@ -397,7 +398,7 @@ async def test_record_publication_error_has_safe_stage_and_live_result(wallets):
 async def test_unreachable_relay_is_not_empty_inventory(monkeypatch, wallets):
     source, target, stored, add = wallets
     class Pool:
-        def __init__(self, *args): pass
+        def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): raise ConnectionError("offline")
         async def __aexit__(self, *args): pass
     monkeypatch.setattr(copy, "ClientPool", Pool)

@@ -108,7 +108,7 @@ async def test_disposable_personal_records_and_catalog(monkeypatch):
         return Acorn(nsec=key.private_key_bech32(), home_relay=url, relays=[url],
                      public_relays=[], mints=['https://mint.invalid'],
                      blossom_home_server='https://blob.invalid', blossom_servers=['https://blob.invalid'],
-                     relay_auth_relays=[url] if auth else [], logging_level=50)
+                     relay_auth_relays=[], auto_home_relay_auth=auth, logging_level=50)
 
     try:
         owner = wallet()

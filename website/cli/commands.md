@@ -13,6 +13,7 @@ live account to generate these help blocks.
 
 ## Index
 
+- [`acorn relay-policy`](#relay-policy)
 - [`acorn test-protected-relay`](#test-protected-relay)
 - [`acorn (global options)`](#global-options)
 - [`acorn abandon-transfer`](#abandon-transfer)
@@ -1310,6 +1311,47 @@ Options:
   -r, --relays TEXT   comma-separated relays to search for the event
   --help              Show this message and exit.
 ```
+
+## acorn relay-policy { #relay-policy }
+
+Read NIP-11 advertised policy from an explicitly selected, trusted relay without
+authentication or publication. No initialized wallet is required.
+
+```text
+Usage: acorn relay-policy [OPTIONS]
+
+Options:
+  --relay TEXT     Explicit trusted ws:// or wss:// relay URL. [required]
+  --timeout FLOAT  Total discovery timeout, greater than 0 and at most 30 seconds. [default: 5]
+  --json           Emit machine-readable discovery results.
+  --help           Show this message and exit.
+```
+
+```bash
+poetry run acorn relay-policy --relay wss://spurline.safebox.dev
+```
+
+Reports `enforced`, `off` or `unknown` for the recognized version-1
+`spurline_access` extension. Missing, malformed, unsupported or unavailable
+policy is **unknown**, not public access. NIP-42 support and global
+`limitation.auth_required` are reported separately when available.
+These are relay claims, not tested enforcement; use the canary test for that.
+
+`ACORN_RELAY_AUTH_RELAYS` grants explicit required-auth permission for additional
+relays (or stricter authentication for the home relay). Acorn wallet operations
+also support automatic challenge-driven AUTH to their configured home relay.
+This wallet-independent command does not select a home relay: it reports the
+explicit allowlist only and warns about advertised requirements without that
+opt-in. Even with opt-in set, this command sends no AUTH,
+wallet identity, cookies or authorization headers and changes no settings.
+
+The fetch maps wss to HTTPS and ws to HTTP, preserves the relay path, refuses
+redirects, limits the document to 64 KiB and bounds the entire request by the
+timeout. HTTP is not authenticated transport. Only pass trusted destinations;
+do not expose this as an arbitrary-URL server-side proxy.
+
+Unknown is a normal discovery result (exit status zero, `policy: "unknown"` in
+JSON), not a successful suitability check. Invalid arguments fail nonzero.
 
 ## acorn test-protected-relay { #test-protected-relay }
 

@@ -1,4 +1,4 @@
-"""Operator-selected relay authentication; no implicit identity disclosure."""
+"""Challenge-driven home-relay AUTH; explicit authorization for other relays."""
 import asyncio
 import json
 import os
@@ -26,7 +26,7 @@ def relay_identity(value):
 
 
 def auth_relays(value=None):
-    """None reads deployment policy; an explicit empty list disables AUTH."""
+    """None reads the explicit allowlist; home-relay authorization is separate."""
     if value is None:
         value = os.environ.get('ACORN_RELAY_AUTH_RELAYS', '')
     if isinstance(value, str):
@@ -39,30 +39,31 @@ def auth_relays(value=None):
 
 def options(wallet, relay):
     configured = getattr(wallet, 'relay_auth_relays', frozenset())
-    if not configured:
-        return {}
-    # Invalid destinations cannot expand the operator's trust list.
     try:
-        matched = relay_identity(relay) in configured
+        identity = relay_identity(relay)
+        if identity in configured:
+            return {'signer': BasicKeySigner(wallet.k), 'require_auth': True}
+        if (getattr(wallet, 'auto_home_relay_auth', False)
+                and identity == relay_identity(wallet.home_relay)):
+            return {'signer': BasicKeySigner(wallet.k), 'require_auth': False}
     except ValueError:
-        matched = False
-    return {'signer': BasicKeySigner(wallet.k), 'require_auth': True} if matched else {}
+        pass
+    return {}
 
 
 def pool(wallet, relays, factory, **kwargs):
     routes = [relays] if isinstance(relays, str) else list(relays)
-    private = [r for r in routes if options(wallet, r)]
-    public = [r for r in routes if r not in private]
-    if not private:
+    groups = {True: [], False: [], None: []}
+    for route in routes:
+        option = options(wallet, route)
+        groups[option['require_auth'] if option else None].append(route)
+    if not groups[True] and not groups[False]:
         return factory(relays, **kwargs)
-    if not public:
-        return factory(routes, **kwargs, signer=BasicKeySigner(wallet.k), require_auth=True)
-    # Stroma's pool uses one signer for every destination. Split explicitly so
-    # no AUTH proof leaks to a public/external destination in a mixed route set.
-    return ScopedPool([
-        factory(private, **kwargs, signer=BasicKeySigner(wallet.k), require_auth=True),
-        factory(public, **kwargs),
-    ])
+    pools = [factory(group, **kwargs, **({'signer': BasicKeySigner(wallet.k), 'require_auth': mode}
+                                       if mode is not None else {}))
+             for mode, group in groups.items() if group]
+    # Never share the home signer with unrelated public destinations.
+    return pools[0] if len(pools) == 1 else ScopedPool(pools)
 
 
 class ScopedPool:

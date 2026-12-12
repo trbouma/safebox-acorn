@@ -617,10 +617,14 @@ class Acorn:
                     blossom_servers: List[str] | None = None,
                     record_limit: int | None = None,
                     service_context_npub: str | None = None,
-                    relay_auth_relays: List[str] | None = None) -> None:
+                    relay_auth_relays: List[str] | None = None,
+                    auto_home_relay_auth: bool = True) -> None:
         
         self.max_proof_event_size = max_proof_event_size
         self.relay_auth_relays = auth_relays(relay_auth_relays)
+        if type(auto_home_relay_auth) is not bool:
+            raise ValueError('auto_home_relay_auth must be a boolean')
+        self.auto_home_relay_auth = auto_home_relay_auth
         self.record_limit = _positive_limit(
             RECORD_LIMIT if record_limit is None else record_limit,
             name="record_limit",
@@ -721,6 +725,23 @@ class Acorn:
 
         
         return None
+
+    async def discover_relay_policy(self, relay: str | None = None, *, timeout: float = 5) -> dict:
+        """Read advertised policy without changing authentication permission."""
+        from acorn.relay_policy import discover_relay_policy
+        target = relay or self.home_relay
+        result = await discover_relay_policy(
+            target, timeout=timeout,
+            relay_auth_relays=list(self.relay_auth_relays),
+        )
+        from acorn.relay_access import options
+        configured = options(self, target)
+        result['authentication_mode'] = ('required' if configured.get('require_auth') else
+                                         'home-challenge' if configured else 'disabled')
+        result['authentication_authorized'] = bool(configured)
+        if configured:
+            result['warning'] = None
+        return result
 
     def _build_discovery_relays(self) -> List[str]:
         relay_pool: List[str] = []
@@ -1336,7 +1357,7 @@ class Acorn:
         return wallet_relay_pool(self, relays, ClientPool, **kwargs)
 
     def _bounded_pool(self, relays):
-        if not getattr(self, 'relay_auth_relays', None):
+        if not getattr(self, 'relay_auth_relays', None) and not getattr(self, 'auto_home_relay_auth', False):
             return _bounded_client_pool(relays)
         # Never fall back to an unsigned client when an adapter rejects AUTH.
         return self._client_pool(relays, timeout=RELAY_QUERY_TIMEOUT_SECONDS,

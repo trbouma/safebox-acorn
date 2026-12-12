@@ -20,7 +20,7 @@ def wallet(relay='wss://home.example', **kwargs):
 def test_opt_in_policy_and_normalization(monkeypatch):
     monkeypatch.delenv('ACORN_RELAY_AUTH_RELAYS', raising=False)
     w = wallet()
-    assert options(w, w.home_relay) == {}
+    assert options(w, w.home_relay)['require_auth'] is False
     monkeypatch.setenv('ACORN_RELAY_AUTH_RELAYS', 'wss://HOME.example:443/')
     w = wallet()
     assert options(w, w.home_relay)['require_auth']
@@ -28,7 +28,8 @@ def test_opt_in_policy_and_normalization(monkeypatch):
     assert options(w, 'wss://home.example.evil') == {}
     assert options(w, 'ws://home.example') == {}
     assert options(w, 'wss://home.example/private') == {}
-    assert options(wallet(relay_auth_relays=[]), w.home_relay) == {}
+    assert options(wallet(relay_auth_relays=[]), w.home_relay)['require_auth'] is False
+    assert options(wallet(relay_auth_relays=[], auto_home_relay_auth=False), w.home_relay) == {}
     assert auth_relays('["wss://home.example/"]') == frozenset(['wss://home.example'])
 
 
@@ -55,6 +56,70 @@ async def test_mixed_routes_never_authenticate_public_relay():
     assert calls[0][0] == [w.home_relay]
     assert await calls[0][1]['signer'].get_public_key() == w.pubkey_hex
     assert calls[1] == (['wss://external.example'], {})
+
+
+def test_home_optional_external_required_and_public_are_separate():
+    w = wallet(relay_auth_relays=['wss://approved.example'])
+    calls = []
+    def factory(routes, **kwargs):
+        calls.append((routes, kwargs))
+        return object()
+    pool(w, [w.home_relay, 'wss://approved.example', 'wss://public.example'], factory)
+    mapped = {routes[0]: kwargs for routes, kwargs in calls}
+    assert mapped[w.home_relay]['require_auth'] is False
+    assert mapped['wss://approved.example']['require_auth'] is True
+    assert mapped['wss://public.example'] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['public', 'challenge', 'late-challenge', 'denied', 'external-challenge'])
+async def test_automatic_home_auth_wire_behavior(mode):
+    seen = []
+    url = None
+    async def relay(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        challenge = 'disposable-challenge'
+        authenticated = False
+        if mode in ('challenge', 'denied', 'external-challenge'):
+            await ws.send_json(['AUTH', challenge])
+        async for message in ws:
+            frame = json.loads(message.data)
+            seen.append(frame[0])
+            if frame[0] == 'AUTH':
+                proof = Event.load(frame[1], validate=True)
+                assert proof.is_valid() and proof.pub_key == w.pubkey_hex
+                assert frame[1]['tags'] == [['relay', url], ['challenge', challenge]]
+                authenticated = mode != 'denied'
+                await ws.send_json(['OK', proof.id, authenticated, '' if authenticated else 'restricted: denied'])
+            elif frame[0] == 'REQ':
+                if mode not in ('public', 'external-challenge') and not authenticated:
+                    await ws.send_json(['CLOSED', frame[1], 'auth-required: authenticate'])
+                    if mode == 'late-challenge':
+                        await ws.send_json(['AUTH', challenge])
+                else:
+                    await ws.send_json(['EOSE', frame[1]])
+            elif frame[0] == 'CLOSE':
+                pass  # CLOSE ends a subscription, not the WebSocket connection.
+        return ws
+    app = web.Application()
+    app.router.add_get('/', relay)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0)
+    await site.start()
+    url = f'ws://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/'
+    w = wallet('wss://different-home.example' if mode == 'external-challenge' else url, relay_auth_relays=[])
+    try:
+        async with w._client_pool([url], timeout=2) as client:
+            if mode == 'denied':
+                with pytest.raises(RelayAuthenticationError):
+                    await client.query({'kinds': [37375]})
+            else:
+                assert await client.query({'kinds': [37375]}) == []
+        assert ('AUTH' in seen) == (mode not in ('public', 'external-challenge'))
+    finally:
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio

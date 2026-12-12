@@ -570,7 +570,7 @@ def _format_proof_check(report: dict) -> str:
 @click.pass_context
 def cli(ctx, config_path, verbose):
     global file_path, config_directory, CONFIG_LOAD_ERROR, LOGGING_LEVEL
-    if ctx.invoked_subcommand == 'test-protected-relay':
+    if ctx.invoked_subcommand in {'test-protected-relay', 'relay-policy'}:
         _configure_cli_logging(verbose)
         return  # Disposable keys only: do not load or harden wallet configuration.
     if config_path:
@@ -3290,6 +3290,33 @@ def test_protected_relay(relay, timeout, yes):
         raise click.ClickException(f'Canary test incomplete ({type(exc).__name__})') from None
 
 
+@click.command('relay-policy', help='Read advertised relay policy without authenticating or publishing.')
+@click.option('--relay', required=True, help='Explicit trusted ws:// or wss:// relay URL.')
+@click.option('--timeout', type=click.FloatRange(min=0, min_open=True, max=30), default=5, show_default=True)
+@click.option('--json', 'json_output', is_flag=True, help='Emit machine-readable discovery results.')
+def relay_policy(relay, timeout, json_output):
+    from acorn.relay_policy import discover_relay_policy
+    try:
+        result = asyncio.run(discover_relay_policy(relay, timeout=timeout))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if json_output:
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(f"Relay: {result['relay']}\nAdvertised protected-kind policy: {result['policy']}")
+        for field, title in [('nip42_advertised', 'NIP-42 advertised'), ('global_auth_required', 'Global AUTH required')]:
+            value = result[field]
+            click.echo(f"{title}: {'unknown' if value is None else 'yes' if value else 'no'}")
+        kinds = result['protected_kinds']
+        click.echo('Protected kinds: ' + ('unknown' if kinds is None else ', '.join(str(r['kind']) for r in kinds) or 'none advertised'))
+        click.echo('Authentication explicitly enabled: ' + ('yes' if result['authentication_opt_in'] else 'no'))
+        click.echo(result['reason'])
+        if result['warning']:
+            click.echo('Warning: ' + result['warning'])
+        click.echo('No authentication sent; no policy or wallet settings changed.')
+
+
+cli.add_command(relay_policy)
 cli.add_command(test_protected_relay)
 cli.add_command(records)
 cli.add_command(info)

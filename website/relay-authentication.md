@@ -1,8 +1,10 @@
 # Optional authenticated relay access
 
-Acorn can use Stroma's NIP-42 client support for explicitly selected relay URLs.
-Authentication is **off by default**. This changes neither record encryption nor
-relay access policy. It does not enable Spurline enforcement.
+Acorn automatically makes its wallet signer available to its **configured home
+relay**. Stroma responds to that relay's NIP-42 AUTH challenge when received;
+relays without AUTH continue to work without an authentication handshake.
+All other relays require an explicit allowlist entry before receiving a signer.
+This changes neither encryption nor relay policy and does not enable enforcement.
 
 ## Protected kinds
 
@@ -20,38 +22,25 @@ Spurline enforces and advertises its policy; Acorn selects trusted destinations
 and the correct signer; Stroma handles authentication transport. See the
 [Spurline protected-kinds design](https://trbouma.github.io/spurline/author-restricted-private-kinds/).
 
-## Discovery: proposed, not implemented
+## Discovery and live authentication
 
-Acorn currently uses the explicit relay URL configuration below. It **does not
-yet fetch NIP-11 or discover protected kinds automatically**. The environment
-variable selects destinations for authentication, not a list of protected kinds.
+Read-only NIP-11 discovery is available through the command and API below. It is
+not a prerequisite or an extra HTTP request on every wallet operation. The live
+AUTH challenge drives home-relay authentication, even if metadata is unknown.
+Unknown metadata never grants permission to authenticate to an external relay.
 
-A future discovery flow would inspect the relay information document for a
-versioned Spurline extension describing protected kinds and their read rules.
-The draft uses `spurline_access`, `version`, `enforcement` and `protected_kinds`,
-with `read: "author"` and `authentication: "nip42"` for kind 37375. These are
-proposed extension fields, not standard NIP-11 fields or a deployed contract.
+The home relay is a trust decision: configuring it authorizes disclosure of the
+wallet public key there if challenged. The private key stays inside Acorn's
+signer. Schemes, paths and hosts must match; redirects cannot expand this grant.
+An AUTH challenge can be sent even for a public operation, so this is not a
+promise to disclose identity only for particular protected kinds.
 
-Discovery must follow these boundaries:
-
-- Treat metadata as a relay claim, not proof that access controls work.
-- Only authenticate to destinations approved by local application/operator policy.
-  Advertisement cannot approve its own relay or disclose the wallet identity to
-  an arbitrary address learned from a QR code, message or payment request.
-- Use bounded retrieval and caching; preserve explicit required-auth settings
-  when metadata is absent, invalid, stale, unsupported or temporarily unavailable.
-- Distinguish global `auth_required` from per-kind restrictions. A false global
-  flag does not prove that every kind is public.
-- Handle NIP-42 responses when policy changes. Refresh/retry within bounds;
-  never interpret access denial as absence, recreate a wallet, or repeat a payment.
-- Resolve the handshake for a mixed-access relay before enabling automatic
-  required-auth queries: the current client waits for an immediate challenge,
-  whereas a relay may otherwise wait for a protected query before challenging.
-
-Discovery changes when Acorn authenticates, not encryption, key custody, or the
-relay's authorization decision. It cannot give one wallet access to another
-author's protected records. Public-data queries and private-state queries must
-not be conflated when interpreting partial results.
+Stroma handles immediate challenges and query-triggered `auth-required:`
+responses with bounded authentication/retry. Rejected or incomplete AUTH raises
+an error, not an empty wallet. No payment is blindly retried after an uncertain
+publication. A relay that silently filters data without challenging cannot be
+diagnosed from an empty response alone; use explicit required-auth mode and
+deployment tests when that stronger guarantee is needed.
 
 ## Configuration
 
@@ -61,7 +50,7 @@ Applications may pass an operator-controlled list at construction:
 wallet = Acorn(
     nsec=existing_nsec,
     home_relay="wss://private.example/",
-    relay_auth_relays=["wss://private.example/"],
+    relay_auth_relays=["wss://additional-trusted.example/"],
 )
 ```
 
@@ -72,8 +61,10 @@ a JSON list). This applies to newly constructed CLI, web and worker Acorns:
 ACORN_RELAY_AUTH_RELAYS=wss://private.example/ poetry run acorn get_user_records --labels
 ```
 
-An explicit constructor list overrides the environment; `[]` disables AUTH for
-that object. Policy is loaded before wallet retrieval and is not taken from
+An explicit constructor list overrides the environment; `[]` removes extra
+required-auth destinations but **does not disable automatic home authentication**.
+To disable both explicitly, pass `auto_home_relay_auth=False, relay_auth_relays=[]`.
+Policy is loaded before wallet retrieval and is not taken from
 relay-backed records, user-supplied QR codes, payment requests or recipient tags.
 No wallet key is added to configuration beyond the existing Acorn custody model.
 
@@ -82,10 +73,15 @@ ports and root trailing slash. Different paths and ws/wss are distinct. No
 wildcard matching, discovery-based trust expansion, credentials, query strings
 or fragments are supported. List every approved endpoint explicitly.
 
-Selected relays use the active wallet's signer with `require_auth=True` on each
+Explicitly allowlisted relays use the active wallet's signer with `require_auth=True` on each
 query/publication connection. The relay must issue its challenge immediately;
 missing AUTH support fails within the operation deadline. Do not set this for a
 current unauthenticated deployment merely to prepare for a future release.
+
+The home relay otherwise uses `require_auth=False` with a signer: no handshake
+is required until challenged. OakGate no longer needs to repeat the configured
+home relay in `ACORN_RELAY_AUTH_RELAYS` after upgrading its Acorn dependency.
+Keeping that entry is supported but selects the stricter required-auth mode.
 
 Other destinations retain unsigned connection access (published events remain
 signed as before). Mixed private/public route sets use separate pools so the
@@ -146,10 +142,32 @@ still require staged integration checks before relay enforcement.
 Acorn's tested Stroma lock revision is
 `93f9562e7c3777aad465c4c6d71d69af066319f1`. A source checkout does not upgrade
 OakGate's dependencies automatically. Publish the Acorn change, update the tested
-consumer locks, then run a canary. Keep Spurline unchanged until those checks pass.
+consumer locks, then run a canary. Keep production protected-kind settings
+unchanged until those checks pass.
 
 Private-network hosting and restricted reads reduce ciphertext exposure; they
 do not make NIP-44 or NIP-42 post-quantum secure, nor revoke previously copied data.
+
+## Read-only relay policy discovery
+
+```sh
+poetry run acorn relay-policy --relay wss://spurline.safebox.dev --json
+```
+
+Applications can call `await wallet.discover_relay_policy()` for the home relay,
+or pass an explicit trusted relay URL. The standalone
+`acorn.relay_policy.discover_relay_policy()` function needs no wallet.
+Discovery is explicit, not an automatic step on every wallet operation.
+The wallet method also reports `authentication_mode` (`home-challenge`,
+`required`, or `disabled`) and `authentication_authorized`. The standalone CLI
+has no selected wallet and reports only the explicit environment opt-in.
+
+The result distinguishes advertised NIP-42 support, global authentication
+requirements and the supported `spurline_access` protected-kind policy. If the
+policy cannot be determined, `policy` is `unknown` and `protected_kinds` is null,
+not an empty list. Discovery never sends AUTH or changes the home-relay grant or
+`ACORN_RELAY_AUTH_RELAYS`. The result always includes
+`enforcement_verified: false`: a relay's advertisement is not proof of enforcement.
 
 ## Disposable personal-record protection test
 
