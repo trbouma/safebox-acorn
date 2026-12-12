@@ -4,6 +4,55 @@ Acorn can use Stroma's NIP-42 client support for explicitly selected relay URLs.
 Authentication is **off by default**. This changes neither record encryption nor
 relay access policy. It does not enable Spurline enforcement.
 
+## Protected kinds
+
+**Protected kinds** are event kinds subject to access restrictions on a particular
+relay. The term describes relay policy, not encryption: an encrypted event may
+still be publicly retrievable as ciphertext, and a protected kind need not be
+encrypted. Acorn continues to encrypt its private records independently.
+
+The initial Spurline proposal is **author-only reads** for kind 37375: the
+requesting connection must authenticate as the event author. Public kinds remain
+available under the relay's ordinary public-read rules. Recipient-only reads and
+delegated access are potential future policies, not automatic capabilities.
+
+Spurline enforces and advertises its policy; Acorn selects trusted destinations
+and the correct signer; Stroma handles authentication transport. See the
+[Spurline protected-kinds design](https://trbouma.github.io/spurline/author-restricted-private-kinds/).
+
+## Discovery: proposed, not implemented
+
+Acorn currently uses the explicit relay URL configuration below. It **does not
+yet fetch NIP-11 or discover protected kinds automatically**. The environment
+variable selects destinations for authentication, not a list of protected kinds.
+
+A future discovery flow would inspect the relay information document for a
+versioned Spurline extension describing protected kinds and their read rules.
+The draft uses `spurline_access`, `version`, `enforcement` and `protected_kinds`,
+with `read: "author"` and `authentication: "nip42"` for kind 37375. These are
+proposed extension fields, not standard NIP-11 fields or a deployed contract.
+
+Discovery must follow these boundaries:
+
+- Treat metadata as a relay claim, not proof that access controls work.
+- Only authenticate to destinations approved by local application/operator policy.
+  Advertisement cannot approve its own relay or disclose the wallet identity to
+  an arbitrary address learned from a QR code, message or payment request.
+- Use bounded retrieval and caching; preserve explicit required-auth settings
+  when metadata is absent, invalid, stale, unsupported or temporarily unavailable.
+- Distinguish global `auth_required` from per-kind restrictions. A false global
+  flag does not prove that every kind is public.
+- Handle NIP-42 responses when policy changes. Refresh/retry within bounds;
+  never interpret access denial as absence, recreate a wallet, or repeat a payment.
+- Resolve the handshake for a mixed-access relay before enabling automatic
+  required-auth queries: the current client waits for an immediate challenge,
+  whereas a relay may otherwise wait for a protected query before challenging.
+
+Discovery changes when Acorn authenticates, not encryption, key custody, or the
+relay's authorization decision. It cannot give one wallet access to another
+author's protected records. Public-data queries and private-state queries must
+not be conflated when interpreting partial results.
+
 ## Configuration
 
 Applications may pass an operator-controlled list at construction:
