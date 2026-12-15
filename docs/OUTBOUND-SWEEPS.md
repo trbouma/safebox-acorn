@@ -114,6 +114,65 @@ Send does not consult the journal. A submitted payment needs independent
 receipt confirmation. A mixed gift needs confirmation for every leg.
 There is no atomic multi-asset commit or automatic refund.
 
+### Checked journal reads and reservation guards
+
+Both Cash and Clear support the same two optional controls. Keep the exact
+approved `FundingQuote` or `SweepLeg` and original operation ID. Do not
+recalculate a quote from a balance after an interrupted payment.
+
+~~~python
+progress = journal.checked_status(
+    giver, operation_id, approved_quote,
+    recipient=gift_public_key, relay=trusted_wss_relay,
+)
+~~~
+
+The read checks the sender-scoped operation, recipient, relay, transfer
+type and every quote field, including mint, unit, keysets, fees and input
+snapshot. It returns only `state`, `event_id` and `recipient_amount`.
+A different intent raises `ValueError`. A missing operation for this sender
+returns `None`. Treat a missing entry after possible dispatch as unresolved.
+Never infer permission to spend from an absent record. The existing
+`status` method still raises `KeyError` for an absent operation.
+
+For a separately authorized **new** operation, the caller can fence a stale
+worker with a synchronous callback. In this example the application owns
+the lease and the transaction that validates and consumes its permission.
+
+~~~python
+def authorize_reservation(ref):
+    return reservations.consume_if_current(ref, worker_token)
+
+progress = await giver.send_recoverable_funding(
+    journal, operation_id, approved_quote,
+    recipient=gift_public_key, relay=trusted_wss_relay,
+    before_reserve=authorize_reservation,
+)
+~~~
+
+`send_recoverable_sweep` accepts the same keyword. The journal calls the
+guard with only the operation ID after a tentative insert wins the
+uniqueness checks, before committing the reservation and before any swap.
+For partial funding this follows the locked inventory and fee recheck.
+The guard must return the literal boolean `True`. Other responses raise
+`PermissionError`. A raised exception propagates. Both failures roll back
+the tentative journal row. Existing operations, recovery, receipt checks
+and input conflicts skip the guard. The guard controls new reservations
+only. It does not prevent publication of an existing prepared transfer.
+
+Keep the callback short. It runs inside a SQLite write transaction.
+Do not call back into the journal, wait for a network service or hold
+an application lock while waiting for a journal write. A separate
+application database cannot commit atomically with the journal. Make
+the permission check conditional on the exact current operation and
+worker token. If the callback commits and the journal commit fails,
+hold the operation for review. Never assume the callback ran exactly
+once across crashes. Retain the ordinary spending reservation until
+settlement or a verified pre-dispatch failure.
+
+Run `python -m pytest tests/unit/test_public_journal.py` for the isolated
+Cash and Clear guard and recovery cases. No journal migration is required.
+
 ### Isolated partial funding checks
 
 Run `python -m pytest tests/unit/test_funding.py`. The fixtures exercise

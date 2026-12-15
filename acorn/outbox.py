@@ -1,7 +1,9 @@
 """Single-host encrypted outbox for Cash and Clear sweeps and funding."""
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -71,14 +73,13 @@ class TransferJournal:
                 raise KeyError("No recorded transfer")
             return row
 
-    def _reserve(self, ref, intent):
+    def _reserve(self, ref, intent, *, before_reserve=None):
         # Commit before export. Only the successful inserter may touch the mint.
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = self._read(db, ref)
             if row is not None:
-                if row['intent'] != intent:
-                    raise ValueError("Transfer reference already bound to different terms")
+                _check_intent(row, intent)
                 return row, False
             leg = intent['leg']
             inputs = _digest(intent['source'], leg['mint'], leg['unit'], leg['_snapshot'])
@@ -90,6 +91,14 @@ class TransferJournal:
                            (ref, inputs, active, self._save(row)))
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Inputs already reserved by a different transfer") from exc
+            # Only the winning insert runs the guard. A veto rolls back the
+            # tentative row before any mint swap or bearer token export.
+            if before_reserve is not None:
+                allowed = before_reserve()
+                if inspect.iscoroutine(allowed):
+                    allowed.close()
+                if allowed is not True:
+                    raise PermissionError("Transfer reservation denied")
             return row, True
 
     def _advance(self, row, state, **data):
@@ -120,6 +129,21 @@ class TransferJournal:
         """Return public progress only. An interrupted export requires review."""
         return _result(self._get(_reference(wallet, operation_id)))
 
+    def checked_status(self, wallet, operation_id, leg, *, recipient, relay):
+        """Check the complete approved quote or sweep and return only public progress.
+
+        Return None for an absent operation. A mismatch raises ValueError.
+        Absence alone never proves that it is safe to submit a new debit.
+        """
+        ref = _reference(wallet, operation_id)
+        intent = _intent(wallet, leg, recipient, relay, isinstance(leg, funding.FundingQuote))
+        with closing(self._connect()) as db:
+            row = self._read(db, ref)
+        if row is None:
+            return None
+        _check_intent(row, intent)
+        return _result(row)
+
 
 def _reference(wallet, operation_id):
     if not isinstance(operation_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', operation_id):
@@ -132,8 +156,7 @@ def _result(row):
                 recipient_amount=row['intent']['leg']['recipient_amount'])
 
 
-async def submit(wallet, journal, operation_id, leg, recipient, relay, *, exact_amount=False):
-    ref = _reference(wallet, operation_id)
+def _intent(wallet, leg, recipient, relay, exact_amount):
     if exact_amount:
         if not isinstance(leg, funding.FundingQuote):
             raise ValueError("Expected an exact funding quote")
@@ -149,18 +172,39 @@ async def submit(wallet, journal, operation_id, leg, recipient, relay, *, exact_
     intent = dict(source=wallet.pubkey_hex, recipient=destination, relay=relay, leg=asdict(leg))
     if exact_amount:
         intent["funding"] = True
+    return intent
+
+
+def _check_intent(row, intent):
+    # Distinguish boolean and numeric terms even where Python equality does not.
+    if json.dumps(row['intent'], sort_keys=True) != json.dumps(intent, sort_keys=True):
+        raise ValueError("Transfer reference already bound to different terms")
+
+
+def _reserve_transfer(journal, ref, intent, guard):
+    if guard is None:
+        # Preserve the original two-argument contract for existing adapters.
+        return journal._reserve(ref, intent)
+    return journal._reserve(ref, intent, before_reserve=guard)
+
+
+async def submit(wallet, journal, operation_id, leg, recipient, relay, *, exact_amount=False,
+                 before_reserve=None):
+    ref = _reference(wallet, operation_id)
+    intent = _intent(wallet, leg, recipient, relay, exact_amount)
+    destination = intent['recipient']
+    guard = None if before_reserve is None else partial(before_reserve, operation_id)
     try:
         row = journal._get(ref)
     except KeyError:
         await wallet._require_reachable_transfer_relays([relay])
         await sweep_restore.require_restore(wallet, leg)
         if exact_amount:
-            row = await funding.export(wallet, journal, ref, intent, leg)
+            row = await funding.export(wallet, journal, ref, intent, leg, guard=guard)
             return await _deliver(wallet, journal, row)
-        row, owner = journal._reserve(ref, intent)
+        row, owner = _reserve_transfer(journal, ref, intent, guard)
     else:
-        if row['intent'] != intent:
-            raise ValueError("Transfer reference already bound to different terms")
+        _check_intent(row, intent)
         owner = False
     if owner:
         def checkpoint(inputs, messages, blinded):

@@ -102,9 +102,9 @@ async def select(wallet, mint, unit, amount, max_fee, keyset=None):
     return min(choices, key=lambda pair: (pair[0].total_fee, pair[0].change, pair[0].input_keyset))
 
 
-async def export(wallet, journal, ref, intent, quote):
+async def export(wallet, journal, ref, intent, quote, *, guard=None):
     """Recheck before reserving. An existing reservation never authorizes another swap."""
-    from acorn import sweep_restore
+    from acorn import outbox, sweep_restore
     await wallet.acquire_lock()
     try:
         if quote.unit == "sat":
@@ -126,7 +126,7 @@ async def export(wallet, journal, ref, intent, quote):
             raise ValueError("Missing funding inputs")
         retained = [[p.id, wallet._canonical_proof_y(p)] for p in inventory
                     if (p.id, p.secret) not in selected]
-        row, owner = journal._reserve(ref, intent)
+        row, owner = outbox._reserve_transfer(journal, ref, intent, guard)
         if not owner:
             return row
 
