@@ -1,4 +1,4 @@
-# Outbound Cash and Clear sweeps
+# Outbound Cash and Clear sweeps and funding
 
 Experimental library API. Existing Send, token export, incoming
 `sweep_ecash_transfers` and `sweep_clear_transfers` keep their ordinary
@@ -62,6 +62,99 @@ The isolated suite uses fixture balances, an in-memory relay and a simulated
 mint. Run with `python -m pytest tests/unit/test_sweep.py`. See the
 [live recovery results](#live-cash-and-clear-recovery-results) for Cash
 and Clear tested separately.
+
+## Recoverable exact-amount funding
+
+Use a fresh source Acorn and the same protected `TransferJournal` described
+below. The giver chooses the **net amount** the recipient should receive.
+The fee limit covers both the source swap and the recipient refresh in
+the same unit. Require a separate approval and operation ID for each asset.
+
+~~~python
+cash = await giver.quote_cash_funding(cash_mint, 1000, max_fee=10)
+clear = await giver.quote_clear_funding(clear_mint, unit, 20, max_fee=0)
+
+# Present each quote, destination and total debit for review before sending.
+for quote in (cash, clear):
+    print(quote.mint, quote.unit, quote.recipient_amount,
+          quote.total_fee, quote.debit, quote.residual)
+
+# Submit only the approved quote. Keep the original ID for recovery.
+progress = await giver.send_recoverable_funding(
+    journal, operation_id, approved_quote,
+    recipient=gift_public_key, relay=trusted_wss_relay,
+)
+~~~
+
+A quote covers one input keyset. `balance` is that keyset's balance.
+`debit` equals the requested amount plus both fees. `change` is the
+value returned from the selected inputs after the debit. `residual`
+includes that change and any untouched inputs in the keyset. An exact
+debit can exhaust the selected balance. Check the approved total before
+submission. A quote does not reserve funds.
+
+The planner prefers lower fees, then smaller change among feasible
+keysets. It rejects amounts that require combining keysets. Clear requires
+a zero-fee output keyset. The sender checks the approved proof snapshot
+and fees again under the wallet lock. A stale quote requires review.
+Unrecognized mints and unsupported restore capabilities block submission.
+
+Use `journal.status`, `resume_sweep` and `reconcile_sweep` for both
+funding and full sweeps. Follow the state table below. Funding records
+the payment boundary and private recovery material for **all** blinded
+outputs before the swap. When the mint returns signatures out of order,
+Acorn matches the original outputs before separating change. Only payment
+proofs enter the recipient token. A retry merges already persisted change
+once and checks for the original history entry. Missing retained inputs
+or incomplete restore data leave the operation unresolved.
+
+The caller must serialize spending from this wallet until settlement.
+Keep the same journal, key and operation ID across restarts. Ordinary
+Send does not consult the journal. A submitted payment needs independent
+receipt confirmation. A mixed gift needs confirmation for every leg.
+There is no atomic multi-asset commit or automatic refund.
+
+### Isolated partial funding checks
+
+Run `python -m pytest tests/unit/test_funding.py`. The fixtures exercise
+reordered restore output, equal payment and change denominations, missing
+signatures, a crash after change persistence, fee limits and stale quotes.
+
+In separate local process-restart trials on 15 December 2026, a disposable
+giver funded another Acorn through a local Spurline relay. Each trial
+discarded a successful source swap reply and resumed twice. Each mint
+recorded two swaps (funding and acceptance) and one restore.
+
+| Local mint | Starting balance | Giver retained | Recipient received | Fees |
+| --- | ---: | ---: | ---: | ---: |
+| Simulated Cash mint | 1,024 sats | 1,019 sats | 3 sats | 2 sats |
+| Clear with disposable database | 8 credits | 5 credits | 3 credits | 0 credits |
+
+### Live partial funding on 15 December 2026
+
+Both live tests deliberately lost the successful **funding** swap reply
+after the encrypted checkpoint reached `swapping`. A fresh process
+recovered the original signatures with NUT-09 and verified the debit and
+recipient credit. Each disposable Acorn then swept its balance back to
+the giver. The [earlier tests](#live-cash-and-clear-recovery-results)
+interrupted the return instead.
+
+| Asset | Selected input | Change | Gift received | Returned to giver | Round-trip fees |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cash at `mint.safebox.dev` | 8 sats | 3 sats | 3 sats | 1 sat | 4 sats |
+| ImagineIF at `clear.safebox.dev` | 1 credit | 0 | 1 credit | 1 credit | 0 |
+
+Cash funding cost two sats and the return cost two more. The Clear
+wallet already had a one-credit proof, so the live test preserved its
+other inputs without creating change. The local Clear trial above
+exercised nonzero change recovery.
+
+Both journals confirmed funding and return. A fresh process resumed
+each confirmed operation with further swaps disabled, checked the
+mint-reported unspent balances and verified both disposable balances
+were zero. Other Clear balances were unchanged. These were individual
+Acorn transfers. Gift activation and mixed-asset settlement in OakGate
+require separate verification.
 
 ## Recoverable submission for one sweep leg
 

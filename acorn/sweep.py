@@ -92,9 +92,7 @@ def _leg(mint, unit, key, proofs, rows):
                     reason, snapshot)
 
 
-async def plan(wallet, mint, unit):
-    """Use only the chosen wallet inventory. Never contact an unrecognized mint."""
-    mint = normalize_mint_url(mint)
+async def _groups(wallet, mint, unit):
     groups = {}
     if unit == "sat":
         by_keyset, _ = wallet._proofs_by_keyset()
@@ -107,6 +105,13 @@ async def plan(wallet, mint, unit):
         unit = wallet._normalize_clear_unit(unit)
         for proof in await wallet.get_clear_proofs(mint, unit):
             groups.setdefault(proof.id, []).append(proof)
+    return groups
+
+
+async def plan(wallet, mint, unit):
+    """Use only the chosen wallet inventory. Never contact an unrecognized mint."""
+    mint = normalize_mint_url(mint)
+    groups = await _groups(wallet, mint, unit)
     if not groups:
         return ()
     rows = await keysets(mint)

@@ -1,4 +1,4 @@
-"""Single-host encrypted outbox for opt-in Cash and Clear sweep legs."""
+"""Single-host encrypted outbox for Cash and Clear sweeps and funding."""
 from contextlib import closing
 from dataclasses import asdict
 import hashlib
@@ -15,7 +15,7 @@ from stroma import BasicKeySigner, Event, Keys
 
 from acorn.stroma_compat import KindOtherGiftWrap
 from acorn.sweep import SweepLeg
-from acorn import sweep_restore
+from acorn import funding, sweep_restore
 from acorn.token_codec import decode_cashu_token
 
 
@@ -132,9 +132,12 @@ def _result(row):
                 recipient_amount=row['intent']['leg']['recipient_amount'])
 
 
-async def submit(wallet, journal, operation_id, leg, recipient, relay):
+async def submit(wallet, journal, operation_id, leg, recipient, relay, *, exact_amount=False):
     ref = _reference(wallet, operation_id)
-    if not isinstance(leg, SweepLeg) or leg.blocked_reason:
+    if exact_amount:
+        if not isinstance(leg, funding.FundingQuote):
+            raise ValueError("Expected an exact funding quote")
+    elif not isinstance(leg, SweepLeg) or leg.blocked_reason:
         raise ValueError("An executable sweep leg is required")
     if not isinstance(recipient, str) or not recipient:
         raise ValueError("A recipient public key is required")
@@ -144,11 +147,16 @@ async def submit(wallet, journal, operation_id, leg, recipient, relay):
             or url.query or url.port == 0 or any(c.isspace() for c in relay)):
         raise ValueError("Use a trusted secure recipient relay")
     intent = dict(source=wallet.pubkey_hex, recipient=destination, relay=relay, leg=asdict(leg))
+    if exact_amount:
+        intent["funding"] = True
     try:
         row = journal._get(ref)
     except KeyError:
         await wallet._require_reachable_transfer_relays([relay])
         await sweep_restore.require_restore(wallet, leg)
+        if exact_amount:
+            row = await funding.export(wallet, journal, ref, intent, leg)
+            return await _deliver(wallet, journal, row)
         row, owner = journal._reserve(ref, intent)
     else:
         if row['intent'] != intent:
@@ -177,7 +185,7 @@ async def _wrap(wallet, row):
     from acorn.acorn import ECASH_TRANSFER_KIND, CLEAR_TRANSFER_KIND, ECASH_TRANSFER_GIFT_WRAP_KIND
 
     intent = row['intent']
-    leg = SweepLeg(**intent['leg'])
+    leg = funding.read_leg(intent)
     token = decode_cashu_token(row['token'])
     if (list(token.get_mints()) != [leg.mint] or token.unit != leg.unit
             or token.get_amount() != leg.token_amount
@@ -188,7 +196,7 @@ async def _wrap(wallet, row):
     kind = ECASH_TRANSFER_KIND if cash else CLEAR_TRANSFER_KIND
     protocol = 'acorn-ecash-transfer' if cash else 'clear-token-transfer'
     payload = dict(version=1, token=row['token'], mint=leg.mint, unit=leg.unit,
-                   amount=leg.token_amount, nonce=row['nonce'], comment='Wallet sweep')
+                   amount=leg.token_amount, nonce=row['nonce'], comment='Wallet funding' if intent.get('funding') else 'Wallet sweep')
     if cash:
         payload.update(type='cashu-token', payment_mode='confirmed', settlement='mint-confirmed',
                        fee_payer='sender', recipient_amount=leg.recipient_amount,
@@ -235,7 +243,7 @@ async def reconcile(wallet, journal, operation_id, receiver):
         raise ValueError("Wrong receiving wallet")
     if row['state'] not in ('prepared', 'submitted'):
         return _result(row)
-    leg = SweepLeg(**intent['leg'])
+    leg = funding.read_leg(intent)
     cash = leg.unit == 'sat'
     receipts = await (receiver.get_continuity_receipts() if cash else receiver.get_clear_receipts())
     found = [r for r in receipts if r.get('event_id') == row['event_id']]

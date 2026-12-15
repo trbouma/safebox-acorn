@@ -6184,6 +6184,24 @@ class Acorn:
                 return parts, fee
         raise ValueError("Mint fee requires too many transfer proofs")
 
+    async def quote_cash_funding(self, mint: str, amount: int, *, max_fee: int):
+        """Quote a net sat amount from one keyset in the loaded Cash inventory."""
+        from .funding import select
+        quote, _ = await select(self, mint, "sat", amount, max_fee)
+        return quote
+
+    async def quote_clear_funding(self, mint: str, unit: str, amount: int, *, max_fee: int):
+        """Quote a net credit amount for one exact Clear mint and CMU."""
+        from .funding import select
+        quote, _ = await select(self, mint, self._normalize_clear_unit(unit), amount, max_fee)
+        return quote
+
+    async def send_recoverable_funding(self, journal, operation_id: str, quote,
+                                       *, recipient: str, relay: str) -> dict:
+        """Fund one destination. Resume and reconcile through the shared sweep journal."""
+        from .outbox import submit
+        return await submit(self, journal, operation_id, quote, recipient, relay, exact_amount=True)
+
     async def quote_cash_sweep(self, mint: str) -> tuple[sweep.SweepLeg, ...]:
         """Plan full-keyset sends from the loaded Cash inventory of one mint."""
         return await sweep.plan(self, mint, "sat")
