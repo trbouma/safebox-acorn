@@ -32,6 +32,7 @@ from stroma import Keys, NIP44Encrypt, Client, ClientPool, Event
 
 from stroma import BasicKeySigner, GiftWrap, util_funcs, Entities, DeduplicateAcceptor
 
+from acorn import sweep
 from acorn.stroma_compat import KindOtherGiftWrap, ExtendedNIP44Encrypt
 from acorn.func_utils import (
     decrypt_and_verify_record_blob,
@@ -4019,6 +4020,8 @@ class Acorn:
         counterparty: str = "",
         keyset: str | None = None,
         token_format: str = "auto",
+        _sweep: sweep.SweepLeg | None = None,
+        _checkpoint=None,
     ) -> dict:
         """Export an exact amount from one Clear balance as a bearer token.
 
@@ -4098,14 +4101,22 @@ class Acorn:
                     "Clear transfer amount is not available within one keyset"
                 )
 
-            self.known_mints[chosen_keyset] = normalized_mint
             swap_inputs = list(proofs_by_keyset[chosen_keyset])
+            sweep_options = {}
+            if _sweep is not None:
+                sweep_options["fee_quote"] = await sweep.verify(
+                    self, _sweep, normalized_mint, normalized_unit, chosen_keyset, swap_inputs, transfer_amount,
+                )
+            if _checkpoint is not None:
+                sweep_options["_checkpoint"] = _checkpoint
+            self.known_mints[chosen_keyset] = normalized_mint
             replacements = await self.swap_for_payment_multi(
                 chosen_keyset,
                 swap_inputs,
                 transfer_amount,
                 unit=normalized_unit,
                 persist_cash=False,
+                **sweep_options,
             )
             payment_proof_count = len(self.powers_of_2_sum(transfer_amount))
             spend_proofs = replacements[:payment_proof_count]
@@ -4190,6 +4201,7 @@ class Acorn:
         comment: str = "Clear transfer",
         expiration: int | None = None,
         relay_hints: List[str] | None = None,
+        _sweep: sweep.SweepLeg | None = None,
     ) -> Dict[str, Any]:
         """Send one exact Clear balance transfer using a NIP-59 gift wrap."""
 
@@ -4226,6 +4238,7 @@ class Acorn:
             amount=amount,
             memo=comment,
             counterparty=recipient_pubkey,
+            **({"keyset": _sweep.input_keyset, "_sweep": _sweep} if _sweep is not None else {}),
         )
         payload = {
             "version": 1,
@@ -6171,6 +6184,46 @@ class Acorn:
                 return parts, fee
         raise ValueError("Mint fee requires too many transfer proofs")
 
+    async def quote_cash_sweep(self, mint: str) -> tuple[sweep.SweepLeg, ...]:
+        """Plan full-keyset sends from the loaded Cash inventory of one mint."""
+        return await sweep.plan(self, mint, "sat")
+
+    async def quote_clear_sweep(self, mint: str, unit: str) -> tuple[sweep.SweepLeg, ...]:
+        """Plan full-keyset sends for one exact Clear mint and CMU."""
+        return await sweep.plan(self, mint, self._normalize_clear_unit(unit))
+
+    async def send_sweep_leg(
+        self, leg: sweep.SweepLeg, *, recipient: str, relay: str | None = None,
+    ) -> Dict[str, Any]:
+        """Submit one approved keyset once. Reconcile before any further send."""
+        if not isinstance(leg, sweep.SweepLeg) or leg.blocked_reason or not recipient.strip():
+            raise ValueError("A spendable sweep leg and recipient are required")
+        if leg.unit == "sat":
+            return await self.send_ecash_transfer(
+                leg.recipient_amount, recipient, relay=relay, fee_quote=leg.fee_quote(),
+                _sweep=leg,
+            )
+        return await self.send_clear_transfer(
+            amount=leg.recipient_amount, recipient=recipient, relay=relay,
+            mint=leg.mint, unit=leg.unit, _sweep=leg,
+        )
+
+    async def send_recoverable_sweep(self, journal, operation_id: str, leg: sweep.SweepLeg,
+                                     *, recipient: str, relay: str) -> dict:
+        """Bind one stable operation ID to an approved sweep, recipient and relay."""
+        from .outbox import submit
+        return await submit(self, journal, operation_id, leg, recipient, relay)
+
+    async def resume_sweep(self, journal, operation_id: str) -> dict:
+        """Continue a saved export or publish the identical prepared event."""
+        from .outbox import resume
+        return await resume(self, journal, operation_id)
+
+    async def reconcile_sweep(self, journal, operation_id: str, receiver) -> dict:
+        """Match the intended receiver's persisted evidence to this exact transfer."""
+        from .outbox import reconcile
+        return await reconcile(self, journal, operation_id, receiver)
+
     async def quote_ecash_transfer(self, amount: int) -> Dict[str, Any]:
         """Read-only sender-paid fee quote using this wallet's loaded cash proofs."""
         amount = int(amount)
@@ -6224,6 +6277,7 @@ class Acorn:
         tendered_currency: str = "SAT",
         relay_hints: List[str] | None = None,
         fee_quote: Dict[str, Any] | None = None,
+        _sweep: sweep.SweepLeg | None = None,
     ) -> Dict[str, Any]:
         """Send ecash to another Acorn via encrypted relay event.
 
@@ -6282,6 +6336,7 @@ class Acorn:
                 tendered_amount=tendered_amount,
                 tendered_currency=tendered_currency,
                 **({'fee_quote': fee_quote} if fee_quote is not None else {}),
+                **({"_sweep": _sweep} if _sweep is not None else {}),
             )
         token_mint = str(decode_cashu_token(token).get_mints()[0])
 
@@ -7057,6 +7112,8 @@ class Acorn:
                     event_id,
                     status="mint-confirmed",
                     confirmed_at=int(time()),
+                    **({"confirmed_amount": int(amount)}
+                       if str(receipt.get("nonce")).startswith("sweep-v1-") else {}),
                     token=None,
                     last_error=None,
                 )
@@ -8256,6 +8313,8 @@ class Acorn:
                             each_event.id,
                             status="mint-confirmed",
                             confirmed_at=int(time()),
+                            **({"confirmed_amount": int(token_amount)}
+                               if str(receipt.get("nonce")).startswith("sweep-v1-") else {}),
                             token=None,
                             last_error=None,
                         )
@@ -14553,6 +14612,7 @@ class Acorn:
         unit: str = "sat",
         persist_cash: bool = True,
         fee_quote: Dict[str, Any] | None = None,
+        _checkpoint=None,
     ) -> List[Proof]:
         # create proofs to melt, and proofs_remaining
 
@@ -14751,6 +14811,9 @@ class Acorn:
         # print(blinded_messages)
         # print(data_to_send)
 
+        if _checkpoint is not None:
+            # Send only the exact blinded outputs recorded for NUT-09.
+            data_to_send["outputs"] = _checkpoint(proofs_to_use, blinded_messages, blinded_values)
         swap_accepted = False
         try:
             self.logger.debug("are we here?")
@@ -15338,6 +15401,8 @@ class Acorn:
         tendered_currency: str = "SAT",
         *,
         fee_quote: Dict[str, Any] | None = None,
+        _sweep: sweep.SweepLeg | None = None,
+        _checkpoint=None,
     ):
 
         recipient_amount = int(amount)
@@ -15349,7 +15414,17 @@ class Acorn:
             lock_acquired = True
             await self._reconcile_spent_proofs_locked()
             await self._require_resolved_pending_melts()
-            if fee_quote is not None:
+            if _sweep is not None:
+                key = _sweep.input_keyset
+                inputs = [proof for proof in self.proofs if proof.id == key]
+                verified = await sweep.verify(
+                    self, _sweep, self.known_mints.get(key, ""), "sat", key, inputs, recipient_amount,
+                )
+                if verified != fee_quote:
+                    raise ValueError("Sweep quote changed")
+                fee_quote = verified
+                amount = verified["token_amount"]
+            elif fee_quote is not None:
                 fresh_quote = await self.quote_ecash_transfer(recipient_amount)
                 if fresh_quote != fee_quote:
                     raise ValueError("Transfer fees or wallet funding changed; review a new quote")
@@ -15396,6 +15471,8 @@ class Acorn:
                         key, type(exc).__name__,
                     )
                     continue
+                if _sweep is not None and input_fee_ppk != _sweep.input_fee_ppk:
+                    raise ValueError("Sweep input fee changed")
                 candidate_proofs = sorted(
                     keyset_proofs[key],
                     key=lambda proof: int(proof.amount),
@@ -15410,6 +15487,9 @@ class Acorn:
                         input_fee_ppk,
                         len(candidate_selected),
                     )
+                    # A sweep must consume even a last input whose value equals its fee.
+                    if _sweep is not None and len(candidate_selected) < len(candidate_proofs):
+                        continue
                     if candidate_amount - candidate_fee >= amount:
                         chosen_keyset = key
                         proofs_to_use = candidate_selected
@@ -15453,7 +15533,13 @@ class Acorn:
                 len(proofs_to_use),
             )
             
-            proofs_remaining = await self.swap_for_payment_multi(chosen_keyset,proofs_to_use, amount, **({'fee_quote': fee_quote} if fee_quote is not None else {}))
+            options = {'fee_quote': fee_quote} if fee_quote is not None else {}
+            if _checkpoint is not None:
+                # Outbound proofs belong only in the encrypted outbox. Never
+                # publish them as spendable change in the sending wallet.
+                options.update(_checkpoint=_checkpoint, persist_cash=False)
+            proofs_remaining = await self.swap_for_payment_multi(
+                chosen_keyset, proofs_to_use, amount, **options)
             
 
             self.logger.debug("op=issue_token status=swap_complete amount=%s proofs_remaining=%s", amount, len(proofs_remaining))

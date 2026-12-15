@@ -25,6 +25,21 @@ The current design supports two storage layers:
 - optional encrypted blob content stored separately, with the blob decryption
   parameters stored inside the encrypted record metadata.
 
+## Relationship to NIP-78
+
+Acorn uses the same addressable storage pattern as
+[NIP-78](https://github.com/nostr-protocol/nips/blob/master/78.md) kind
+`30078`, not that kind's namespace. The author, kind and first `d` value
+identify a record under NIP-01. Acorn derives the lookup value from the
+private key and label, encrypts the contents to the author's own key with
+NIP-44, and separates records (`37375`) from catalog and state (`37376`).
+Changing the kind changes the address, even with the same author and label.
+NIP-78's ordinary kind `78` does not replace earlier entries by `d` tag.
+
+Encryption protects content independently of
+[relay authentication](https://trbouma.github.io/safebox-acorn/relay-authentication/).
+Repeated writes to one address remain linkable to the relay.
+
 ## Goals
 
 - Store private records on Nostr relays without exposing record contents.

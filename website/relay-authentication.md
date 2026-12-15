@@ -1,5 +1,12 @@
 # Optional authenticated relay access
 
+For the cross-product policy rationale, see Spurline's
+[quantum-threat defense-in-depth brief](https://trbouma.github.io/spurline/policy-briefs/quantum-threat-defense-in-depth/).
+Restricting ciphertext collection complements encryption but does not make
+NIP-44 or NIP-42 quantum-resistant. Both currently depend on the wallet's
+classical key; attachment keys stored inside encrypted records share that
+envelope's exposure if the key is later compromised.
+
 Acorn automatically makes its wallet signer available to its **configured home
 relay**. Stroma responds to that relay's NIP-42 AUTH challenge when received;
 relays without AUTH continue to work without an authentication handshake.
@@ -13,14 +20,37 @@ relay. The term describes relay policy, not encryption: an encrypted event may
 still be publicly retrievable as ciphertext, and a protected kind need not be
 encrypted. Acorn continues to encrypt its private records independently.
 
-The initial Spurline proposal is **author-only reads** for kind 37375: the
-requesting connection must authenticate as the event author. Public kinds remain
-available under the relay's ordinary public-read rules. Recipient-only reads and
-delegated access are potential future policies, not automatic capabilities.
+Spurline supports **author-only reads** for explicitly configured kinds. The
+requesting connection must authenticate as the event author. Protection is off
+by default. Public kinds remain available under the relay's ordinary read rules.
 
 Spurline enforces and advertises its policy; Acorn selects trusted destinations
 and the correct signer; Stroma handles authentication transport. See the
 [Spurline protected-kinds design](https://trbouma.github.io/spurline/author-restricted-private-kinds/).
+
+## How private records relate to NIP-78
+
+[NIP-78](https://github.com/nostr-protocol/nips/blob/master/78.md) describes
+using a relay of your choice to store application data. Acorn follows the same
+pattern with its own event kinds. For example, saving a new version of a record
+called "Insurance" reuses the same private lookup tag. The relay can select
+the latest version without learning the label or decrypting the record.
+
+| Kind | Purpose |
+| --- | --- |
+| `30078` | NIP-78 addressable application data, identified by author, kind and `d` tag. |
+| `78` | NIP-78 ordinary events for keeping multiple entries, even when grouped by a common tag. |
+| `37375` | Acorn's default encrypted record, including the label and payload. |
+| `37376` | Acorn's encrypted record catalog and operational state. |
+| `39991` | Synthetic access test using disposable keys, not a wallet record. |
+
+Acorn encrypts records with NIP-44 even on an open relay. NIP-42 lets the
+relay check who is requesting the ciphertext. NIP-78 recommends authentication
+for both publication and retrieval of its two kinds, with reads limited to the
+author. Spurline's optional read restrictions apply to the three Acorn and test
+kinds above, not to `78` or `30078`. A successful
+[canary test](https://trbouma.github.io/spurline/protected-kinds-canary/)
+does not establish that your wallet records are protected on that relay.
 
 ## Discovery and live authentication
 
