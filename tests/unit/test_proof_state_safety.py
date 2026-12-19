@@ -330,17 +330,22 @@ async def test_swap_for_payment_multi_subtracts_input_fee_from_outputs(monkeypat
         def raise_for_status(self):
             return None
 
+    lifecycle = []
+
     class FakeHttpClient:
         def __init__(self, *args, **kwargs):
             pass
 
         async def __aenter__(self):
+            lifecycle.append("open")
             return self
 
         async def __aexit__(self, exc_type, exc, traceback):
+            lifecycle.append("close")
             return False
 
         async def get(self, url, **kwargs):
+            lifecycle.append(url.split("/v1/")[1].split("/")[0])
             if url.endswith("/v1/keysets"):
                 return Response(
                     {"keysets": [{"id": keyset, "active": True, "input_fee_ppk": 100}]}
@@ -363,6 +368,7 @@ async def test_swap_for_payment_multi_subtracts_input_fee_from_outputs(monkeypat
             )
 
         async def post(self, url, **kwargs):
+            lifecycle.append(url.split("/v1/")[1].split("/")[0])
             if url.endswith("/v1/checkstate"):
                 return Response({"states": [{"state": "UNSPENT"} for _ in proofs]})
             captured["swap"] = kwargs["json"]
@@ -381,6 +387,7 @@ async def test_swap_for_payment_multi_subtracts_input_fee_from_outputs(monkeypat
              "output_fee_ppk":100,"token_amount":21,"sender_fee":1,
              "denominations":[16,4,1]} if sender_paid else None
     replacements = await wallet.swap_for_payment_multi(keyset, proofs, 21, fee_quote=quote)
+    assert lifecycle == ["open", "keysets", "checkstate", "swap", "keys", "close"]
     assert sorted(p.amount for p in replacements[:3]) == [1,4,16]
     if sender_paid:
         assert sum(p.amount for p in replacements[:3]) - 1 == 20

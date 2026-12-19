@@ -37,6 +37,18 @@ but never inside, the sat-denominated Cash Balance. A user can accept a pending
 transfer in Safebox Web or with `acorn clear accept <event-id>`, then inspect it
 with `acorn clear balances` and `acorn clear history`. Use `acorn clear issue AMOUNT --mint URL --unit CMU` to withdraw an existing balance as a private bearer token. Pre-swap crash recovery remains under development.
 
+For withdrawal diagnostics, add `--timings` to a planned `acorn clear issue`
+command. This still withdraws funds. The CLI writes a `timings_ms` JSON object
+to stderr with stage names and elapsed milliseconds. The private token or
+`--json` result stays on stdout. Keep stdout private. The total starts inside
+the CLI, excluding Poetry and Python startup. The history time includes the
+balance snapshot. On failure the report covers only stages attempted.
+
+Each swap uses one HTTP client for keysets, proof states, the swap and mint
+keys. Wallet record and Clear event writes wait for relay acknowledgements on
+pool exit. Verified writes still require read-back before proceeding.
+
+
 [Read the Clear Transfer Wallet Milestone](./docs/CLEAR-TRANSFER-WALLET-MILESTONE-2026-08-17.md).
 
 Record listings request up to 1,024 relay events by default. This is a

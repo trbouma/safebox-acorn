@@ -360,8 +360,15 @@ Options:
   --unit TEXT    Canonical CMU. Required.
   --keyset TEXT  Restrict withdrawal to one full v2 keyset.
   --json         Include the token, amount and remaining balance in JSON.
+  --timings      Write stage durations in milliseconds to stderr.
   --help         Show this message and exit.
 ```
+
+Use `--timings` during a planned withdrawal. It spends funds as usual.
+The `timings_ms` JSON object on stderr contains stage names and durations
+only. The total excludes process startup. The `history_and_snapshot` time
+includes `snapshot`. Compare `mint_swap` with the relay and wallet stages
+to see where time went. Each mint timing includes network latency.
 
 Standard output contains the private bearer token. Protect it from logs,
 shared terminals and clipboard history. After an interruption check balances

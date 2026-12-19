@@ -2272,7 +2272,10 @@ def clear_balances(json_output, no_names):
 @click.option("--unit", required=True, help="Canonical cmu-... unit.")
 @click.option("--keyset", help="Restrict withdrawal to one full keyset ID.")
 @click.option("--json", "json_output", is_flag=True, help="Include amount, balance and token in JSON.")
-def clear_issue(amount, mint, unit, keyset, json_output):
+@click.option("--timings", is_flag=True, help="Write withdrawal stage durations in milliseconds to stderr.")
+def clear_issue(amount, mint, unit, keyset, json_output, timings):
+    from acorn.issue_timing import collect, measure
+
     if not re.fullmatch(r"cmu-[0-9a-f]{16}", unit):
         raise click.BadParameter("Expected a canonical Clear CMU", param_hint="--unit")
     if keyset is not None and not re.fullmatch(r"01[0-9a-f]{64}", keyset):
@@ -2281,17 +2284,25 @@ def clear_issue(amount, mint, unit, keyset, json_output):
     async def withdraw():
         wallet = Acorn(nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
                        mints=MINTS, logging_level=LOGGING_LEVEL)
-        await wallet.load_data()
+        await measure("load_wallet", wallet.load_data())
         return await wallet.export_clear_token(
             mint=mint, unit=unit, amount=amount, keyset=keyset
         )
 
     try:
-        result = asyncio.run(withdraw())
+        with collect(timings) as durations:
+            result = asyncio.run(measure("total", withdraw()))
     except Exception:
         raise click.ClickException(
             "Clear withdrawal failed. Check the mint, unit, balance and history before retrying."
         ) from None
+    finally:
+        if timings:
+            # A closed diagnostic stream must not prevent delivery of the token.
+            try:
+                click.echo(json.dumps({"timings_ms": durations}), err=True)
+            except (OSError, ValueError):
+                pass
     if json_output:
         _emit_json(result)
     else:

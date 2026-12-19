@@ -174,6 +174,30 @@ def memory_relay(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_clear_publications_wait_for_pool_exit_without_fixed_sleeps(monkeypatch):
+    class DeferredPool(MemoryPool):
+        pending = None
+
+        def publish(self, event):
+            self.pending = event
+
+        async def __aexit__(self, *args):
+            if self.pending is not None:
+                super().publish(self.pending)
+            return False
+
+    monkeypatch.setattr(acorn_module, "ClientPool", DeferredPool)
+    acorn = wallet()
+    await acorn.set_wallet_info("test", "value", verify=True)
+    await acorn.add_clear_proof_event(
+        mint="https://clear.one", unit="cmu-one", proofs=[proof(1, "keyset-a", "1")],
+        verify=True,
+    )
+    assert len(MemoryPool.events) == 2
+    acorn_module.asyncio.sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_clear_balances_partition_mints_units_keysets_and_rollovers():
     acorn = wallet()
     cash_proofs = list(acorn.proofs)

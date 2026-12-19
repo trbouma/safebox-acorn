@@ -32,6 +32,7 @@ from stroma import Keys, NIP44Encrypt, Client, ClientPool, Event
 
 from stroma import BasicKeySigner, GiftWrap, util_funcs, Entities, DeduplicateAcceptor
 
+from acorn.issue_timing import measure
 from acorn import sweep
 from acorn.stroma_compat import KindOtherGiftWrap, ExtendedNIP44Encrypt
 from acorn.func_utils import (
@@ -3837,7 +3838,7 @@ class Acorn:
 
         async with self._client_pool([self.home_relay]) as client:
             client.publish(event)
-            await asyncio.sleep(0.2)
+            # The pool awaits publication acknowledgements on context exit.
 
         if verify:
             verify_filter = [{
@@ -4044,11 +4045,11 @@ class Acorn:
 
         lock_acquired = False
         try:
-            await self.acquire_lock()
+            await measure("lock", self.acquire_lock())
             lock_acquired = True
             active_records = [
                 record
-                for record in await self._load_clear_proof_state()
+                for record in await measure("load_clear", self._load_clear_proof_state())
                 if record["state"].mint == normalized_mint
                 and record["state"].unit == normalized_unit
             ]
@@ -4135,20 +4136,20 @@ class Acorn:
             )
             created_event_ids: List[str] = []
             if retained_proofs:
-                proof_result = await self.add_clear_proof_event(
+                proof_result = await measure("save_change", self.add_clear_proof_event(
                     mint=normalized_mint,
                     unit=normalized_unit,
                     proofs=retained_proofs,
                     deleted_event_ids=destroyed_event_ids,
                     source_receipts=sorted(source_receipts),
                     verify=True,
-                )
+                ))
                 created_event_ids = [str(proof_result["event_id"])]
             else:
-                await self.delete_clear_proof_events(
+                await measure("save_deletion", self.delete_clear_proof_events(
                     destroyed_event_ids,
                     verify=True,
-                )
+                ))
 
             token = encode_cashu_token(TokenV3(
                 token=[
@@ -4160,7 +4161,7 @@ class Acorn:
                 memo=transfer_memo,
                 unit=normalized_unit,
             ), token_format=token_format)
-            history_result = await self.add_clear_transaction_history(
+            history_result = await measure("history_and_snapshot", self.add_clear_transaction_history(
                 direction="out",
                 operation="send",
                 amount=transfer_amount,
@@ -4171,7 +4172,7 @@ class Acorn:
                 destroyed=destroyed_event_ids,
                 counterparty=str(counterparty or ""),
                 verify=True,
-            )
+            ))
             replacement_amount = sum(int(proof.amount) for proof in replacements)
             return {
                 "status": "OK",
@@ -4188,7 +4189,7 @@ class Acorn:
             }
         finally:
             if lock_acquired:
-                await self.release_lock()
+                await measure("unlock", self.release_lock())
 
     async def send_clear_transfer(
         self,
@@ -4599,7 +4600,7 @@ class Acorn:
             verify=verify,
             verify_timeout=verify_timeout,
         )
-        await self._publish_balance_snapshot_best_effort(refresh_clear=True)
+        await measure("snapshot", self._publish_balance_snapshot_best_effort(refresh_clear=True))
         return result
 
     async def get_clear_transaction_history(
@@ -4872,7 +4873,7 @@ class Acorn:
             )
             n_msg.sign(self.privkey_hex)
             c.publish(n_msg)
-            await asyncio.sleep(0.2)
+            # The pool awaits publication acknowledgements on context exit.
             self.logger.debug(
                 "op=set_wallet_info status=published event_id=%s kind=%s relays=%s",
                 n_msg.id,
@@ -14647,24 +14648,53 @@ class Acorn:
         # create proofs to melt, and proofs_remaining
 
         try:
-            await self._preflight_proof_persistence()
+            await measure("relay_preflight", self._preflight_proof_persistence())
         except (RuntimeError, httpx.TransportError) as exc:
             detail = str(exc).strip() or type(exc).__name__
             raise RetryablePreSwapError(
                 f"Proof persistence preflight failed before mint swap: {detail}"
             ) from exc
 
-        swap_amount =0
-        count = 0
-        
-        headers = { "Content-Type": "application/json"}
         timeout = httpx.Timeout(30.0, connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            proofs = await self._swap_with_mint(
+                client, keyset_to_use, proofs_to_use, payment_amount,
+                unit=unit, fee_quote=fee_quote, _checkpoint=_checkpoint,
+            )
+
+        # A successful swap has consumed its inputs at the mint. Persist every
+        # replacement before callers compact the wallet so an interrupted
+        # follow-up remains recoverable from relay state.
+        if persist_cash:
+            try:
+                await self.add_proofs_obj(proofs, verify=True)
+            except (RuntimeError, ValueError, TypeError, httpx.HTTPError) as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                raise AmbiguousSwapError(
+                    "Mint swap completed but replacement proof persistence "
+                    f"could not be verified: {detail}"
+                ) from exc
+
+        return proofs
+
+    async def _swap_with_mint(
+        self,
+        client: httpx.AsyncClient,
+        keyset_to_use: str,
+        proofs_to_use: List[Proof],
+        payment_amount: int,
+        *,
+        unit: str,
+        fee_quote: Dict[str, Any] | None,
+        _checkpoint,
+    ) -> List[Proof]:
+        """Use one operation-scoped connection pool for all four mint requests."""
+        headers = {"Content-Type": "application/json"}
         keyset_url = f"{self.known_mints[keyset_to_use]}/v1/keysets"
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(keyset_url, headers=headers)
-                response.raise_for_status()
-                keyset_response = response.json()
+            response = await measure("mint_keysets", client.get(keyset_url, headers=headers))
+            response.raise_for_status()
+            keyset_response = response.json()
         except httpx.TransportError as exc:
             detail = str(exc).strip() or type(exc).__name__
             raise RetryablePreSwapError(
@@ -14747,11 +14777,10 @@ class Acorn:
         data_to_send = {"Ys": checkstate_ys}  
         self.logger.debug("op=swap_for_payment_multi status=checkstate_payload")
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(url=checkstate_url, json=data_to_send, headers=headers)
-                response.raise_for_status()
-                checkstate_response = response.json()
-                self.logger.debug("op=swap_for_payment_multi status=checkstate_response")
+            response = await measure("mint_checkstate", client.post(url=checkstate_url, json=data_to_send, headers=headers))
+            response.raise_for_status()
+            checkstate_response = response.json()
+            self.logger.debug("op=swap_for_payment_multi status=checkstate_response")
         except httpx.TransportError as exc:
             detail = str(exc).strip() or type(exc).__name__
             raise RetryablePreSwapError(
@@ -14846,71 +14875,69 @@ class Acorn:
             data_to_send["outputs"] = _checkpoint(proofs_to_use, blinded_messages, blinded_values)
         swap_accepted = False
         try:
-            self.logger.debug("are we here?")
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            try:
+                response = await measure("mint_swap", client.post(url=swap_url, json=data_to_send, headers=headers))
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                raise RetryablePreSwapError(
+                    f"Mint connection failed before swap submission: {detail}"
+                ) from exc
+            except httpx.TransportError as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                raise AmbiguousSwapError(
+                    f"Mint swap transport outcome is unknown: {detail}"
+                ) from exc
+            if response.status_code >= 400:
+                response_text = response.text
+                stale_proof_error = False
                 try:
-                    response = await client.post(url=swap_url, json=data_to_send, headers=headers)
-                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                    detail = str(exc).strip() or type(exc).__name__
-                    raise RetryablePreSwapError(
-                        f"Mint connection failed before swap submission: {detail}"
-                    ) from exc
-                except httpx.TransportError as exc:
-                    detail = str(exc).strip() or type(exc).__name__
-                    raise AmbiguousSwapError(
-                        f"Mint swap transport outcome is unknown: {detail}"
-                    ) from exc
-                if response.status_code >= 400:
-                    response_text = response.text
-                    stale_proof_error = False
-                    try:
-                        response_json = response.json()
-                        stale_proof_error = (
-                            response_json.get("code") == 11001
-                            or "Token already spent" in str(response_json.get("detail", ""))
-                        )
-                    except Exception:
-                        stale_proof_error = "Token already spent" in response_text
-                    self.logger.warning(
-                        "op=swap_for_payment_multi status=swap_http_error keyset=%s code=%s body=%s",
-                        keyset_to_use,
-                        response.status_code,
-                        response_text,
+                    response_json = response.json()
+                    stale_proof_error = (
+                        response_json.get("code") == 11001
+                        or "Token already spent" in str(response_json.get("detail", ""))
                     )
-                    if stale_proof_error:
-                        raise RuntimeError(
-                            "swap rejected because one or more selected proofs were already spent "
-                            f"(keyset {keyset_to_use}, mint {self.known_mints.get(keyset_to_use)}). "
-                            "Local wallet proof state is stale. Refresh/reconcile proofs before retrying payment."
-                        )
-                    raise RuntimeError(
-                        f"swap failed with HTTP {response.status_code}: {response_text}"
-                    )
-                swap_accepted = True
-                promises = response.json()['signatures']
-
-                mint_key_url = f"{self.known_mints[keyset_to_use]}/v1/keys/{keyset}"
-                response = await client.get(mint_key_url, headers=headers)
-                response.raise_for_status()
-                response_keysets = response.json()["keysets"]
-                response_keyset = next(
-                    (
-                        candidate
-                        for candidate in response_keysets
-                        if str(candidate.get("id") or "") == str(keyset)
-                    ),
-                    None,
+                except Exception:
+                    stale_proof_error = "Token already spent" in response_text
+                self.logger.warning(
+                    "op=swap_for_payment_multi status=swap_http_error keyset=%s code=%s body=%s",
+                    keyset_to_use,
+                    response.status_code,
+                    response_text,
                 )
-                if response_keyset is None and len(response_keysets) == 1:
-                    # Some mints omit the keyset id from an exact
-                    # /v1/keys/<id> response. The endpoint itself already
-                    # scopes this single result to the requested keyset.
-                    response_keyset = response_keysets[0]
-                if response_keyset is None:
+                if stale_proof_error:
                     raise RuntimeError(
-                        f"mint did not return keys for output keyset {keyset}"
+                        "swap rejected because one or more selected proofs were already spent "
+                        f"(keyset {keyset_to_use}, mint {self.known_mints.get(keyset_to_use)}). "
+                        "Local wallet proof state is stale. Refresh/reconcile proofs before retrying payment."
                     )
-                keys = response_keyset["keys"]
+                raise RuntimeError(
+                    f"swap failed with HTTP {response.status_code}: {response_text}"
+                )
+            swap_accepted = True
+            promises = response.json()['signatures']
+
+            mint_key_url = f"{self.known_mints[keyset_to_use]}/v1/keys/{keyset}"
+            response = await measure("mint_keys", client.get(mint_key_url, headers=headers))
+            response.raise_for_status()
+            response_keysets = response.json()["keysets"]
+            response_keyset = next(
+                (
+                    candidate
+                    for candidate in response_keysets
+                    if str(candidate.get("id") or "") == str(keyset)
+                ),
+                None,
+            )
+            if response_keyset is None and len(response_keysets) == 1:
+                # Some mints omit the keyset id from an exact
+                # /v1/keys/<id> response. The endpoint itself already
+                # scopes this single result to the requested keyset.
+                response_keyset = response_keysets[0]
+            if response_keyset is None:
+                raise RuntimeError(
+                    f"mint did not return keys for output keyset {keyset}"
+                )
+            keys = response_keyset["keys"]
             # print(keys)
             
             i = 0
@@ -14959,22 +14986,6 @@ class Acorn:
                 e,
             )
             raise RuntimeError(f"ERROR {detail}") from e
-        
-        for each in proofs:
-            pass
-        # A successful swap has consumed its inputs at the mint. Persist every
-        # replacement before callers compact the wallet so an interrupted
-        # follow-up remains recoverable from relay state.
-        if persist_cash:
-            try:
-                await self.add_proofs_obj(proofs, verify=True)
-            except (RuntimeError, ValueError, TypeError, httpx.HTTPError) as exc:
-                detail = str(exc).strip() or type(exc).__name__
-                raise AmbiguousSwapError(
-                    "Mint swap completed but replacement proof persistence "
-                    f"could not be verified: {detail}"
-                ) from exc
-        # now need break out proofs for payment and proofs remaining
 
         return proofs
 

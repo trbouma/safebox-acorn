@@ -1652,6 +1652,23 @@ def test_clear_issue_cli(monkeypatch, tmp_path):
     assert calls == [{"amount": 1, "mint":opts[1], "unit":opts[3], "keyset":opts[5]}]
 
 
+    if result.stderr_bytes is None:  # Click 8.1 combines streams by default.
+        runner = CliRunner(mix_stderr=False)
+    timed = runner.invoke(cli.clear_wallet, ["issue", "1", *opts, "--timings", "--json"])
+    assert timed.exit_code == 0
+    assert json.loads(timed.stdout) == {"token": "cashuBfixture", "amount": 1}
+    durations = json.loads(timed.stderr)["timings_ms"]
+    assert set(durations) == {"load_wallet", "total"}
+    assert durations["total"] >= durations["load_wallet"] >= 0
+
+    monkeypatch.setattr(Wallet, "load_data", AsyncMock(side_effect=RuntimeError("private detail")))
+    failed = runner.invoke(cli.clear_wallet, ["issue", "1", *opts, "--timings"])
+    assert failed.exit_code != 0
+    assert "private detail" not in failed.output
+    assert "timings_ms" in failed.stderr
+    assert not failed.stdout
+
+
 def test_clear_names_match_mint_unit_and_all_keysets(monkeypatch, tmp_path):
     cli = _load_cli(monkeypatch, tmp_path)
     from acorn import clear_labels
