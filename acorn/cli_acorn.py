@@ -2275,6 +2275,7 @@ def clear_balances(json_output, no_names):
 @click.option("--timings", is_flag=True, help="Write withdrawal stage durations in milliseconds to stderr.")
 def clear_issue(amount, mint, unit, keyset, json_output, timings):
     from acorn.issue_timing import collect, measure
+    from acorn.withdrawal_relay import withdrawal_session
 
     if not re.fullmatch(r"cmu-[0-9a-f]{16}", unit):
         raise click.BadParameter("Expected a canonical Clear CMU", param_hint="--unit")
@@ -2284,10 +2285,11 @@ def clear_issue(amount, mint, unit, keyset, json_output, timings):
     async def withdraw():
         wallet = Acorn(nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
                        mints=MINTS, logging_level=LOGGING_LEVEL)
-        await measure("load_wallet", wallet.load_data())
-        return await wallet.export_clear_token(
-            mint=mint, unit=unit, amount=amount, keyset=keyset
-        )
+        async with withdrawal_session(wallet):
+            await measure("load_wallet", wallet.load_data(load_cash=False))
+            return await wallet.export_clear_token(
+                mint=mint, unit=unit, amount=amount, keyset=keyset
+            )
 
     try:
         with collect(timings) as durations:

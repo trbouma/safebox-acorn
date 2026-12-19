@@ -238,3 +238,83 @@ async def test_authenticated_record_lifecycle_copy_inventory_and_wallet_load():
         assert {first.pubkey_hex, second.pubkey_hex} == set(seen)
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["public", "auto", "required", "denied", "lost_ack"])
+async def test_withdrawal_session_is_bound_to_wallet_and_socket(mode):
+    from acorn.withdrawal_relay import withdrawal_session, home_pool
+    from stroma import ClientPool
+
+    connections = []
+    proofs = []
+    writes = []
+
+    async def relay(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        connections.append(ws)
+        authenticated = mode == "public"
+        if not authenticated:
+            await ws.send_json(["AUTH", "challenge"])
+        async for message in ws:
+            frame = json.loads(message.data)
+            if frame[0] == "AUTH":
+                proof = Event.load(frame[1], validate=True)
+                proofs.append(proof.pub_key)
+                authenticated = mode != "denied"
+                await ws.send_json(["OK", proof.id, authenticated, ""])
+            elif frame[0] == "REQ":
+                if authenticated:
+                    await ws.send_json(["EOSE", frame[1]])
+                else:
+                    assert mode not in ("required", "lost_ack")
+                    await ws.send_json(["CLOSED", frame[1], "auth-required: login"])
+            elif frame[0] == "EVENT":
+                assert authenticated
+                writes.append(frame[1]["id"])
+                if mode == "lost_ack":
+                    await ws.close()
+                    break
+                await ws.send_json(["OK", frame[1]["id"], True, ""])
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", relay)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"ws://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"
+    w = wallet(url, relay_auth_relays=[url] if mode in ("required", "lost_ack") else [])
+    try:
+        async with withdrawal_session(w):
+            assert home_pool(wallet(url), [url], ClientPool) is None
+            assert home_pool(w, ["wss://elsewhere.example"], ClientPool) is None
+            async with w._bounded_pool([url]) as client:
+                if mode == "denied":
+                    with pytest.raises(RelayAuthenticationError):
+                        await client.query({"kinds": [1]})
+                    assert not writes
+                    return
+                assert await client.query({"kinds": [1]}) == []
+            if mode == "lost_ack":
+                from stroma import RelayError
+
+                with pytest.raises(RelayError):
+                    await w.set_wallet_info("test", "disposable")
+                async with w._client_pool([url]) as client:
+                    assert await client.query({"kinds": [1]}) == []
+                assert len(connections) == 2
+                assert proofs == [w.pubkey_hex, w.pubkey_hex]
+                assert len(writes) == 1
+                return
+            async with withdrawal_session(w):
+                await w.set_wallet_info("test", "disposable")
+            async with w._client_pool([url]) as client:
+                assert await client.query({"kinds": [1]}) == []
+            assert len(connections) == len(writes) == 1
+            assert proofs == ([] if mode == "public" else [w.pubkey_hex])
+        assert home_pool(w, [url], ClientPool) is None
+    finally:
+        await runner.cleanup()

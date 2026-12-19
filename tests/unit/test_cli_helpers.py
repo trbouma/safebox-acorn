@@ -1632,10 +1632,10 @@ def test_clear_issue_cli(monkeypatch, tmp_path):
 
     class Wallet:
         def __init__(self, **kwargs):
-            pass
+            self.home_relay = kwargs["home_relay"]
 
-        async def load_data(self):
-            pass
+        async def load_data(self, *, load_cash):
+            assert load_cash is False
 
         async def export_clear_token(self, **kwargs):
             calls.append(kwargs)

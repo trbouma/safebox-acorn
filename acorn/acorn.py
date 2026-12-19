@@ -33,6 +33,7 @@ from stroma import Keys, NIP44Encrypt, Client, ClientPool, Event
 from stroma import BasicKeySigner, GiftWrap, util_funcs, Entities, DeduplicateAcceptor
 
 from acorn.issue_timing import measure
+from acorn.withdrawal_relay import home_pool, withdrawal_session
 from acorn import sweep
 from acorn.stroma_compat import KindOtherGiftWrap, ExtendedNIP44Encrypt
 from acorn.func_utils import (
@@ -1262,7 +1263,7 @@ class Acorn:
             "advisory": "NIP-09 deletion requests are advisory; relay retention behavior can vary.",
         }
    
-    async def load_data(self, force_profile_creation: bool=False):
+    async def load_data(self, force_profile_creation: bool=False, *, load_cash: bool=True):
         self.logger.debug(f"load data. Force profile creation {force_profile_creation}")
 
         try:
@@ -1334,7 +1335,9 @@ class Acorn:
                 raise RuntimeError(f"No wallet data found on {self.home_relay}")
 
 
-        await self._load_proofs()
+        if load_cash:
+            await self._load_proofs()
+        self._cash_deferred = not load_cash
         
         return
     
@@ -1356,9 +1359,13 @@ class Acorn:
         return "OK"
 
     def _client_pool(self, relays, **kwargs):
-        return wallet_relay_pool(self, relays, ClientPool, **kwargs)
+        shared = home_pool(self, relays, ClientPool, kwargs.get("timeout"))
+        return shared or wallet_relay_pool(self, relays, ClientPool, **kwargs)
 
     def _bounded_pool(self, relays):
+        shared = home_pool(self, relays, ClientPool, RELAY_QUERY_TIMEOUT_SECONDS)
+        if shared is not None:
+            return shared
         if not getattr(self, 'relay_auth_relays', None) and not getattr(self, 'auto_home_relay_auth', False):
             return _bounded_client_pool(relays)
         # Never fall back to an unsigned client when an adapter rejects AUTH.
@@ -1998,16 +2005,27 @@ class Acorn:
                     if isinstance(existing, dict)
                     else await self.get_clear_balances()
                 )
+        cash = None
+        if getattr(self, "_cash_deferred", False):
+            # Clear-only CLI startup skipped Cash proofs. Never publish a false
+            # zero or use cached amounts for spending.
+            existing = await self.get_balance_snapshot()
+            if existing is not None:
+                cash = existing["cash"]
+            else:
+                await self._load_proofs()
+        if cash is None:
+            cash = {
+                "amount": sum(int(proof.amount) for proof in self.proofs),
+                "proof_count": len(self.proofs),
+                "event_ids": [str(each) for each in getattr(self, "proof_event_ids", [])],
+            }
         payload = self._validate_balance_snapshot(
             {
                 "type": "acorn-balance-snapshot",
                 "version": BALANCE_SNAPSHOT_VERSION,
                 "observed_at": int(time()),
-                "cash": {
-                    "amount": sum(int(proof.amount) for proof in self.proofs),
-                    "proof_count": len(self.proofs),
-                    "event_ids": [str(each) for each in getattr(self, "proof_event_ids", [])],
-                },
+                "cash": cash,
                 "clear": [
                     {
                         "mint": row.get("mint"),
@@ -2039,12 +2057,17 @@ class Acorn:
         self,
         *,
         refresh_clear: bool = False,
+        clear_records: list[dict] | None = None,
     ) -> None:
         """Refresh the display cache without changing transaction outcome."""
 
         try:
+            kwargs = {}
+            if clear_records is not None:
+                kwargs["clear_balances"] = self._clear_balances_from_records(clear_records)
             await asyncio.wait_for(
                 self.publish_balance_snapshot(
+                    **kwargs,
                     refresh_clear=refresh_clear,
                     verify=False,
                 ),
@@ -3968,9 +3991,13 @@ class Acorn:
     async def get_clear_balances(self) -> List[dict]:
         """Return spendable Clear balances grouped by exact mint and CMU."""
 
+        return self._clear_balances_from_records(await self._load_clear_proof_state())
+
+    @staticmethod
+    def _clear_balances_from_records(records: list[dict]) -> list[dict]:
         balances: dict[tuple[str, str], dict] = {}
         seen: set[tuple[str, str, str, str]] = set()
-        for record in await self._load_clear_proof_state():
+        for record in records:
             state: ClearProofState = record["state"]
             key = (state.mint, state.unit)
             row = balances.setdefault(
@@ -4026,8 +4053,8 @@ class Acorn:
     ) -> dict:
         """Export an exact amount from one Clear balance as a bearer token.
 
-        The operation never reads or writes the ordinary Cash proof state. It
-        consumes proofs from exactly one normalized mint and canonical CMU,
+        The operation leaves ordinary Cash proofs unspent. It consumes
+        proofs from exactly one normalized mint and canonical CMU,
         persists the replacement Clear state, and appends an outgoing Clear
         history event before returning bearer material to the caller.
         """
@@ -4043,153 +4070,163 @@ class Acorn:
         if len(transfer_memo) > 200:
             raise ValueError("Clear transfer memo must be 200 characters or fewer")
 
-        lock_acquired = False
-        try:
-            await measure("lock", self.acquire_lock())
-            lock_acquired = True
-            active_records = [
-                record
-                for record in await measure("load_clear", self._load_clear_proof_state())
-                if record["state"].mint == normalized_mint
-                and record["state"].unit == normalized_unit
-            ]
-            if not active_records:
-                raise ValueError("The selected Clear balance was not found")
+        async with withdrawal_session(self):
+            lock_acquired = False
+            try:
+                await measure("lock", self.acquire_lock())
+                lock_acquired = True
+                records = await measure("load_clear", self._load_clear_proof_state())
+                active_records = [
+                    record for record in records
+                    if record["state"].mint == normalized_mint
+                    and record["state"].unit == normalized_unit
+                ]
+                if not active_records:
+                    raise ValueError("The selected Clear balance was not found")
 
-            unique: dict[tuple[str, str], Proof] = {}
-            source_receipts: set[str] = set()
-            for record in active_records:
-                state: ClearProofState = record["state"]
-                source_receipts.update(state.source_receipts)
-                for proof in state.proofs:
-                    unique.setdefault((str(proof.id), str(proof.secret)), proof)
-            balance_proofs = list(unique.values())
-            available_amount = sum(int(proof.amount) for proof in balance_proofs)
-            if transfer_amount > available_amount:
-                raise ValueError(
-                    "Clear transfer amount exceeds the selected Clear balance"
-                )
+                unique: dict[tuple[str, str], Proof] = {}
+                source_receipts: set[str] = set()
+                for record in active_records:
+                    state: ClearProofState = record["state"]
+                    source_receipts.update(state.source_receipts)
+                    for proof in state.proofs:
+                        unique.setdefault((str(proof.id), str(proof.secret)), proof)
+                balance_proofs = list(unique.values())
+                available_amount = sum(int(proof.amount) for proof in balance_proofs)
+                if transfer_amount > available_amount:
+                    raise ValueError(
+                        "Clear transfer amount exceeds the selected Clear balance"
+                    )
 
-            proofs_by_keyset: dict[str, List[Proof]] = {}
-            amounts_by_keyset: dict[str, int] = {}
-            for proof in balance_proofs:
-                keyset_id = str(proof.id)
-                proofs_by_keyset.setdefault(keyset_id, []).append(proof)
-                amounts_by_keyset[keyset_id] = (
-                    amounts_by_keyset.get(keyset_id, 0) + int(proof.amount)
+                proofs_by_keyset: dict[str, List[Proof]] = {}
+                amounts_by_keyset: dict[str, int] = {}
+                for proof in balance_proofs:
+                    keyset_id = str(proof.id)
+                    proofs_by_keyset.setdefault(keyset_id, []).append(proof)
+                    amounts_by_keyset[keyset_id] = (
+                        amounts_by_keyset.get(keyset_id, 0) + int(proof.amount)
+                    )
+                requested_keyset = str(keyset or "").strip()
+                if requested_keyset:
+                    chosen_keyset = (
+                        requested_keyset
+                        if amounts_by_keyset.get(requested_keyset, 0) >= transfer_amount
+                        else None
+                    )
+                else:
+                    chosen_keyset = next(
+                        (
+                            keyset_id
+                            for keyset_id in sorted(
+                                amounts_by_keyset,
+                                key=lambda candidate: amounts_by_keyset[candidate],
+                            )
+                            if amounts_by_keyset[keyset_id] >= transfer_amount
+                        ),
+                        None,
+                    )
+                if chosen_keyset is None:
+                    raise ValueError(
+                        "Clear transfer amount is not available within one keyset"
+                    )
+
+                swap_inputs = list(proofs_by_keyset[chosen_keyset])
+                sweep_options = {}
+                if _sweep is not None:
+                    sweep_options["fee_quote"] = await sweep.verify(
+                        self, _sweep, normalized_mint, normalized_unit, chosen_keyset, swap_inputs, transfer_amount,
+                    )
+                if _checkpoint is not None:
+                    sweep_options["_checkpoint"] = _checkpoint
+                self.known_mints[chosen_keyset] = normalized_mint
+                replacements = await self.swap_for_payment_multi(
+                    chosen_keyset,
+                    swap_inputs,
+                    transfer_amount,
+                    unit=normalized_unit,
+                    persist_cash=False,
+                    **sweep_options,
                 )
-            requested_keyset = str(keyset or "").strip()
-            if requested_keyset:
-                chosen_keyset = (
-                    requested_keyset
-                    if amounts_by_keyset.get(requested_keyset, 0) >= transfer_amount
-                    else None
+                payment_proof_count = len(self.powers_of_2_sum(transfer_amount))
+                spend_proofs = replacements[:payment_proof_count]
+                keep_proofs = replacements[payment_proof_count:]
+                if sum(int(proof.amount) for proof in spend_proofs) != transfer_amount:
+                    raise RuntimeError("Mint swap returned the wrong Clear transfer amount")
+
+                unaffected_proofs = [
+                    proof
+                    for proof in balance_proofs
+                    if str(proof.id) != chosen_keyset
+                ]
+                retained_proofs = [*unaffected_proofs, *keep_proofs]
+                destroyed_event_ids = sorted(
+                    str(record["event_id"]) for record in active_records
                 )
-            else:
-                chosen_keyset = next(
-                    (
-                        keyset_id
-                        for keyset_id in sorted(
-                            amounts_by_keyset,
-                            key=lambda candidate: amounts_by_keyset[candidate],
+                created_event_ids: List[str] = []
+                if retained_proofs:
+                    proof_result = await measure("save_change", self.add_clear_proof_event(
+                        mint=normalized_mint,
+                        unit=normalized_unit,
+                        proofs=retained_proofs,
+                        deleted_event_ids=destroyed_event_ids,
+                        source_receipts=sorted(source_receipts),
+                        verify=True,
+                    ))
+                    created_event_ids = [str(proof_result["event_id"])]
+                else:
+                    await measure("save_deletion", self.delete_clear_proof_events(
+                        destroyed_event_ids,
+                        verify=True,
+                    ))
+
+                # Derive display state only after verified replacement or deletion.
+                remaining = [row for row in records if row["event_id"] not in destroyed_event_ids]
+                if retained_proofs:
+                    remaining.append({
+                        "event_id": created_event_ids[0],
+                        "state": active_records[0]["state"].model_copy(update={"proofs": retained_proofs}),
+                    })
+
+                token = encode_cashu_token(TokenV3(
+                    token=[
+                        TokenV3Token(
+                            mint=normalized_mint,
+                            proofs=spend_proofs,
                         )
-                        if amounts_by_keyset[keyset_id] >= transfer_amount
-                    ),
-                    None,
-                )
-            if chosen_keyset is None:
-                raise ValueError(
-                    "Clear transfer amount is not available within one keyset"
-                )
-
-            swap_inputs = list(proofs_by_keyset[chosen_keyset])
-            sweep_options = {}
-            if _sweep is not None:
-                sweep_options["fee_quote"] = await sweep.verify(
-                    self, _sweep, normalized_mint, normalized_unit, chosen_keyset, swap_inputs, transfer_amount,
-                )
-            if _checkpoint is not None:
-                sweep_options["_checkpoint"] = _checkpoint
-            self.known_mints[chosen_keyset] = normalized_mint
-            replacements = await self.swap_for_payment_multi(
-                chosen_keyset,
-                swap_inputs,
-                transfer_amount,
-                unit=normalized_unit,
-                persist_cash=False,
-                **sweep_options,
-            )
-            payment_proof_count = len(self.powers_of_2_sum(transfer_amount))
-            spend_proofs = replacements[:payment_proof_count]
-            keep_proofs = replacements[payment_proof_count:]
-            if sum(int(proof.amount) for proof in spend_proofs) != transfer_amount:
-                raise RuntimeError("Mint swap returned the wrong Clear transfer amount")
-
-            unaffected_proofs = [
-                proof
-                for proof in balance_proofs
-                if str(proof.id) != chosen_keyset
-            ]
-            retained_proofs = [*unaffected_proofs, *keep_proofs]
-            destroyed_event_ids = sorted(
-                str(record["event_id"]) for record in active_records
-            )
-            created_event_ids: List[str] = []
-            if retained_proofs:
-                proof_result = await measure("save_change", self.add_clear_proof_event(
+                    ],
+                    memo=transfer_memo,
+                    unit=normalized_unit,
+                ), token_format=token_format)
+                history_result = await measure("history_and_snapshot", self.add_clear_transaction_history(
+                    direction="out",
+                    operation="send",
+                    amount=transfer_amount,
                     mint=normalized_mint,
                     unit=normalized_unit,
-                    proofs=retained_proofs,
-                    deleted_event_ids=destroyed_event_ids,
-                    source_receipts=sorted(source_receipts),
+                    memo=transfer_memo,
+                    created=created_event_ids,
+                    destroyed=destroyed_event_ids,
+                    counterparty=str(counterparty or ""),
+                    snapshot_records=remaining,
                     verify=True,
                 ))
-                created_event_ids = [str(proof_result["event_id"])]
-            else:
-                await measure("save_deletion", self.delete_clear_proof_events(
-                    destroyed_event_ids,
-                    verify=True,
-                ))
-
-            token = encode_cashu_token(TokenV3(
-                token=[
-                    TokenV3Token(
-                        mint=normalized_mint,
-                        proofs=spend_proofs,
-                    )
-                ],
-                memo=transfer_memo,
-                unit=normalized_unit,
-            ), token_format=token_format)
-            history_result = await measure("history_and_snapshot", self.add_clear_transaction_history(
-                direction="out",
-                operation="send",
-                amount=transfer_amount,
-                mint=normalized_mint,
-                unit=normalized_unit,
-                memo=transfer_memo,
-                created=created_event_ids,
-                destroyed=destroyed_event_ids,
-                counterparty=str(counterparty or ""),
-                verify=True,
-            ))
-            replacement_amount = sum(int(proof.amount) for proof in replacements)
-            return {
-                "status": "OK",
-                "token": token,
-                "amount": transfer_amount,
-                "mint": normalized_mint,
-                "unit": normalized_unit,
-                "fee": sum(int(proof.amount) for proof in swap_inputs)
-                - replacement_amount,
-                "balance": sum(int(proof.amount) for proof in retained_proofs),
-                "created_event_ids": created_event_ids,
-                "destroyed_event_ids": destroyed_event_ids,
-                "history_event_id": str(history_result.get("event_id") or ""),
-            }
-        finally:
-            if lock_acquired:
-                await measure("unlock", self.release_lock())
+                replacement_amount = sum(int(proof.amount) for proof in replacements)
+                return {
+                    "status": "OK",
+                    "token": token,
+                    "amount": transfer_amount,
+                    "mint": normalized_mint,
+                    "unit": normalized_unit,
+                    "fee": sum(int(proof.amount) for proof in swap_inputs)
+                    - replacement_amount,
+                    "balance": sum(int(proof.amount) for proof in retained_proofs),
+                    "created_event_ids": created_event_ids,
+                    "destroyed_event_ids": destroyed_event_ids,
+                    "history_event_id": str(history_result.get("event_id") or ""),
+                }
+            finally:
+                if lock_acquired:
+                    await measure("unlock", self.release_lock())
 
     async def send_clear_transfer(
         self,
@@ -4572,6 +4609,7 @@ class Acorn:
         source_event: str = "",
         counterparty: str = "",
         timestamp: int | None = None,
+        snapshot_records: list[dict] | None = None,
         verify: bool = True,
         verify_timeout: float = RELAY_VERIFY_TIMEOUT_SECONDS,
     ) -> dict:
@@ -4600,7 +4638,9 @@ class Acorn:
             verify=verify,
             verify_timeout=verify_timeout,
         )
-        await measure("snapshot", self._publish_balance_snapshot_best_effort(refresh_clear=True))
+        await measure("snapshot", self._publish_balance_snapshot_best_effort(
+            refresh_clear=True, clear_records=snapshot_records,
+        ))
         return result
 
     async def get_clear_transaction_history(
@@ -11062,6 +11102,7 @@ class Acorn:
         }]
        
         content = await self._async_load_proofs(FILTER)
+        self._cash_deferred = False
 
         
         
@@ -13321,7 +13362,8 @@ class Acorn:
             )
             n_msg.sign(self.privkey_hex)
             c.publish(n_msg)
-            await asyncio.sleep(1)
+            if record_kind != CLEAR_PROOF_KIND:
+                await asyncio.sleep(1)
 
         if verify:
             verify_filter = [{

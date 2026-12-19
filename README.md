@@ -48,6 +48,13 @@ Each swap uses one HTTP client for keysets, proof states, the swap and mint
 keys. Wallet record and Clear event writes wait for relay acknowledgements on
 pool exit. Verified writes still require read-back before proceeding.
 
+Clear withdrawals reuse one home-relay WebSocket for the operation. Each new
+connection follows the wallet’s relay authentication policy. The wallet still
+loads Clear proofs under lock and verifies change or deletion before updating
+the display snapshot. The CLI defers Bitcoin proof loading and preserves the
+existing Cash display entry, loading Cash proofs if the snapshot is missing.
+Snapshot failures are best-effort. Cached balances never authorize spending.
+
 
 [Read the Clear Transfer Wallet Milestone](./docs/CLEAR-TRANSFER-WALLET-MILESTONE-2026-08-17.md).
 

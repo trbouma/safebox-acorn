@@ -829,3 +829,52 @@ async def test_clear_acceptance_resumes_after_journal_failure_without_double_cre
     acorn.add_clear_transaction_history.assert_awaited_once()
     assert "token" not in receipts[0]
     assert acorn.release_lock.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [1, 2])
+async def test_export_uses_verified_snapshot_without_reloading_clear(amount):
+    w = wallet()
+    w.known_mints = {}
+    w.acquire_lock = AsyncMock()
+    w.release_lock = AsyncMock()
+    w._cash_deferred = True
+    w._load_proofs = AsyncMock()
+    cached_cash = {"amount": 12, "proof_count": 2, "event_ids": ["f" * 64]}
+    w.get_balance_snapshot = AsyncMock(return_value={"cash": cached_cash})
+    for mint, unit, value in [("one", "a", 2), ("two", "a", 4), ("one", "b", 8)]:
+        await w.add_clear_proof_event(
+            mint="https://clear." + mint, unit="cmu-" + unit,
+            proofs=[proof(value, "keyset-a", str(value))],
+        )
+    w._load_clear_proof_state = AsyncMock(wraps=w._load_clear_proof_state)
+    w.swap_for_payment_multi = AsyncMock(return_value=(
+        [proof(1, "keyset-a", "7"), proof(1, "keyset-a", "9")]
+        if amount == 1 else [proof(2, "keyset-a", "8")]
+    ))
+    w.set_wallet_info = AsyncMock(return_value={})
+    result = await w.export_clear_token(mint="https://clear.one", unit="cmu-a", amount=amount)
+    w._load_clear_proof_state.assert_awaited_once()
+    w._load_proofs.assert_not_awaited()
+    snapshot = json.loads(w.set_wallet_info.await_args.args[1])
+    assert snapshot["cash"] == cached_cash
+    expected = {("https://clear.two", "cmu-a"): 4, ("https://clear.one", "cmu-b"): 8}
+    if amount == 1:
+        expected["https://clear.one", "cmu-a"] = 1
+        assert snapshot["clear"][0]["event_ids"] == result["created_event_ids"]
+    assert {(r["mint"], r["unit"]): r["amount"] for r in snapshot["clear"]} == expected
+
+
+@pytest.mark.asyncio
+async def test_deferred_cash_falls_back_on_cache_miss_and_skips_on_error():
+    w = wallet()
+    w._cash_deferred = True
+    w._load_proofs = AsyncMock()
+    w.get_balance_snapshot = AsyncMock(return_value=None)
+    w.set_wallet_info = AsyncMock(return_value={})
+    await w._publish_balance_snapshot_best_effort(clear_records=[])
+    w._load_proofs.assert_awaited_once()
+    assert json.loads(w.set_wallet_info.await_args.args[1])["cash"]["amount"] == 999
+    w.get_balance_snapshot.side_effect = RuntimeError("invalid snapshot")
+    await w._publish_balance_snapshot_best_effort(clear_records=[])
+    w.set_wallet_info.assert_awaited_once()
