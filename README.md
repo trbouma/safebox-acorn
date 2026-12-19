@@ -35,8 +35,7 @@ keyset-bound transferable unit; Acorn keeps each one in its own balance domain.
 Safebox Web uses this path to show organization-issued Clear Balances beside,
 but never inside, the sat-denominated Cash Balance. A user can accept a pending
 transfer in Safebox Web or with `acorn clear accept <event-id>`, then inspect it
-with `acorn clear balances` and `acorn clear history`. Onward Clear spending and
-the stronger pre-swap crash-recovery journal remain under development.
+with `acorn clear balances` and `acorn clear history`. Use `acorn clear issue AMOUNT --mint URL --unit CMU` to withdraw an existing balance as a private bearer token. Pre-swap crash recovery remains under development.
 
 [Read the Clear Transfer Wallet Milestone](./docs/CLEAR-TRANSFER-WALLET-MILESTONE-2026-08-17.md).
 

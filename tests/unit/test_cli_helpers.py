@@ -1410,6 +1410,7 @@ def test_receive_clear_command_stores_pending_receipts(monkeypatch, tmp_path):
 
 
 def test_clear_balances_command_reports_each_mint_and_unit(monkeypatch, tmp_path):
+    monkeypatch.setattr("acorn.clear_labels._keysets", lambda mint: [])
     cli = _load_cli(monkeypatch, tmp_path)
 
     class FakeAcorn:
@@ -1623,3 +1624,52 @@ async def test_burn_lightning_auto_amount_uses_fee_aware_quote():
     assert result["payment"]["amount"] == 20
     assert result["payment"]["fees"] == 1
     assert result["payment"]["estimated_total"] == 21
+
+
+def test_clear_issue_cli(monkeypatch, tmp_path):
+    cli = _load_cli(monkeypatch, tmp_path)
+    calls = []
+
+    class Wallet:
+        def __init__(self, **kwargs):
+            pass
+
+        async def load_data(self):
+            pass
+
+        async def export_clear_token(self, **kwargs):
+            calls.append(kwargs)
+            return {"token": "cashuBfixture", "amount": 1}
+
+    monkeypatch.setattr(cli, "Acorn", Wallet)
+    opts = ["--mint", "https://mint.example", "--unit", "cmu-0011223344556677", "--keyset", "01"+"ab"*32]
+    runner = CliRunner()
+    for invalid in [["0", *opts], ["1"], ["1", *opts, "--unit", "sat"]]:
+        assert runner.invoke(cli.clear_wallet, ["issue", *invalid]).exit_code != 0
+    assert not calls
+    result = runner.invoke(cli.clear_wallet, ["issue", "1", *opts])
+    assert result.output == "cashuBfixture\n"
+    assert calls == [{"amount": 1, "mint":opts[1], "unit":opts[3], "keyset":opts[5]}]
+
+
+def test_clear_names_match_mint_unit_and_all_keysets(monkeypatch, tmp_path):
+    cli = _load_cli(monkeypatch, tmp_path)
+    from acorn import clear_labels
+    rows = [{"unit":"u","id":"k","friendly_name":"Credits"}]
+    calls = []
+    def fetch(mint):
+        calls.append(mint)
+        return rows if mint == "a" else []
+    monkeypatch.setattr(clear_labels,"_keysets",fetch)
+    def balance(mint, unit, keys):
+        return {"mint":mint,"unit":unit,"amount":1,"proof_count":1,
+                "keysets":[{"keyset":k,"amount":1,"proof_count":1} for k in keys]}
+    balances = [balance("a","u","k"),balance("a","u","kx"),balance("b","u","k"),balance("a","v","k")]
+    clear_labels.add_friendly_names(balances)
+    assert calls == ["a","b"]
+    assert "Credits (u)" in cli._format_clear_balances(balances)
+    assert all("friendly_name" not in b for b in balances[1:])
+    rows.append(rows[0])
+    b = balance("a","u","k")
+    clear_labels.add_friendly_names([b])
+    assert "friendly_name" not in b

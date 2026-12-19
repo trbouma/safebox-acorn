@@ -417,8 +417,10 @@ def _format_clear_balances(balances: list[dict]) -> str:
         return "No spendable Clear balances."
     lines = ["Clear balances:"]
     for balance in balances:
+        name = balance.get("friendly_name")
+        unit = f"{name} ({balance['unit']})" if name else balance["unit"]
         lines.append(
-            f"- {balance['amount']} {balance['unit']} from {balance['mint']} "
+            f"- {balance['amount']} {unit} from {balance['mint']} "
             f"in {balance['proof_count']} proof(s)"
         )
         for keyset in balance.get("keysets") or []:
@@ -2230,14 +2232,15 @@ def balance(json_output, show_mints, verify_mint_state):
         click.echo(_format_balance_by_mint(mint_balances))
 
 
-@click.group("clear", help="Inspect spendable Clear balances and history")
+@click.group("clear", help="Manage Clear balances, Mint Notes and history")
 def clear_wallet():
     pass
 
 
 @clear_wallet.command("balances", help="Show spendable Clear balances")
 @click.option("--json", "json_output", is_flag=True, help="Emit JSON output.")
-def clear_balances(json_output):
+@click.option("--no-names", is_flag=True, help="Skip public mint metadata requests.")
+def clear_balances(json_output, no_names):
     acorn_obj = Acorn(
         nsec=NSEC,
         relays=RELAYS,
@@ -2254,10 +2257,45 @@ def clear_balances(json_output):
             return
         raise click.ClickException(f"Unable to load Clear balances: {exc}") from exc
 
+    if not no_names:
+        from acorn.clear_labels import add_friendly_names
+        add_friendly_names(balances)
     if json_output:
         _emit_json({"status": "OK", "balances": balances})
         return
     click.echo(_format_clear_balances(balances))
+
+
+@clear_wallet.command("issue", help="Withdraw existing Mint Notes as a private bearer token. This spends wallet funds.")
+@click.argument("amount", type=click.IntRange(min=1))
+@click.option("--mint", required=True, help="Exact Clear mint URL.")
+@click.option("--unit", required=True, help="Canonical cmu-... unit.")
+@click.option("--keyset", help="Restrict withdrawal to one full keyset ID.")
+@click.option("--json", "json_output", is_flag=True, help="Include amount, balance and token in JSON.")
+def clear_issue(amount, mint, unit, keyset, json_output):
+    if not re.fullmatch(r"cmu-[0-9a-f]{16}", unit):
+        raise click.BadParameter("Expected a canonical Clear CMU", param_hint="--unit")
+    if keyset is not None and not re.fullmatch(r"01[0-9a-f]{64}", keyset):
+        raise click.BadParameter("Expected a full v2 keyset ID", param_hint="--keyset")
+
+    async def withdraw():
+        wallet = Acorn(nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
+                       mints=MINTS, logging_level=LOGGING_LEVEL)
+        await wallet.load_data()
+        return await wallet.export_clear_token(
+            mint=mint, unit=unit, amount=amount, keyset=keyset
+        )
+
+    try:
+        result = asyncio.run(withdraw())
+    except Exception:
+        raise click.ClickException(
+            "Clear withdrawal failed. Check the mint, unit, balance and history before retrying."
+        ) from None
+    if json_output:
+        _emit_json(result)
+    else:
+        click.echo(result["token"])
 
 
 @clear_wallet.command("accept", help="Accept a pending Clear transfer")

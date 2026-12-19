@@ -28,6 +28,7 @@ live account to generate these help blocks.
 - [`acorn clear`](#clear)
 - [`acorn clear accept`](#clear-accept)
 - [`acorn clear balances`](#clear-balances)
+- [`acorn clear issue`](#clear-issue)
 - [`acorn clear history`](#clear-history)
 - [`acorn create_grant`](#create-grant)
 - [`acorn create_request`](#create-request)
@@ -106,7 +107,7 @@ Commands:
   check-proofs                 Check proof state at each mint without...
   checklock                    acquire lock
   claim-deposit                Claim proofs from an existing paid mint...
-  clear                        Inspect spendable Clear balances and history
+  clear                        Manage Clear balances, Mint Notes and history
   create_grant                 create grant from offer
   create_request               create request from grant
   delete                       request deletion of a private wallet record
@@ -304,7 +305,7 @@ Clear-credit command group. Discovery is handled by `receive-clear`; acceptance 
 ```text
 Usage: acorn clear [OPTIONS] COMMAND [ARGS]...
 
-  Inspect spendable Clear balances and history
+  Manage Clear balances, Mint Notes and history
 
 Options:
   --help  Show this message and exit.
@@ -312,6 +313,7 @@ Options:
 Commands:
   accept    Accept a pending Clear transfer
   balances  Show spendable Clear balances
+  issue     Withdraw existing Mint Notes as a private bearer token
   history   Show append-only Clear transaction history
 ```
 
@@ -331,17 +333,39 @@ Options:
 
 ## acorn clear balances { #clear-balances }
 
-Displays spendable Clear balances by their mint/unit context. Pending receipts are not equivalent to spendable Clear proofs.
+Lists spendable balances. By default Acorn requests public keysets once per
+HTTPS mint. A friendly name appears only when the exact unit and all held
+keysets agree. Use `--no-names` to avoid those metadata requests.
 
 ```text
 Usage: acorn clear balances [OPTIONS]
 
-  Show spendable Clear balances
+Options:
+  --json      Emit JSON output.
+  --no-names  Skip public mint metadata requests.
+  --help      Show this message and exit.
+```
+
+## acorn clear issue { #clear-issue }
+
+Withdraw an existing balance as a bearer token. This reduces spendable
+funds immediately and creates no new supply. Acorn chooses one qualifying
+keyset unless you specify one. Check the recipient's terms first.
+
+```text
+Usage: acorn clear issue [OPTIONS] AMOUNT
 
 Options:
-  --json  Emit JSON output.
-  --help  Show this message and exit.
+  --mint TEXT    Exact Clear mint URL. Required.
+  --unit TEXT    Canonical CMU. Required.
+  --keyset TEXT  Restrict withdrawal to one full v2 keyset.
+  --json         Include the token, amount and remaining balance in JSON.
+  --help         Show this message and exit.
 ```
+
+Standard output contains the private bearer token. Protect it from logs,
+shared terminals and clipboard history. After an interruption check balances
+and history before attempting another withdrawal.
 
 ## acorn clear history { #clear-history }
 

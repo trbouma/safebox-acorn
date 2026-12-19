@@ -55,7 +55,7 @@ File permissions are hardened to `0600` and the default account directory to
 | Create or recover an identity | `init`, `recover`, `set --import-nsec` |
 | Inspect balances and payments | `balance`, `check-proofs`, `txhistory`, `pending-transfers` |
 | Fund or pay | `deposit`, `claim-deposit`, `pay`, `ecash-transfer`, `mint-transfer` |
-| Work with Clear credits | `receive-clear`, `clear balances`, `clear accept`, `clear history` |
+| Work with Clear credits | `receive-clear`, `clear balances`, `clear issue`, `clear accept`, `clear history` |
 | Store and inspect private records | `put`, `get`, `get_user_records`, `get_blob` |
 | Move records to a new identity | `records copy` |
 | Copy signed events to another relay, keeping the identity | `replicate` |

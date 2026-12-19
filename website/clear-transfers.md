@@ -59,10 +59,10 @@ tombstone so the same relay event does not return.
 
 ## The milestone and the boundary
 
-The working product-family flow now reaches from Clear issuance to Acorn
-receipt and Safebox Web display. The next stage is atomic acceptance into
-encrypted kind `7380` proof state, kind `7381` transfer history, and onward
-spending.
+After acceptance, inspect spendable Mint Notes with `acorn clear balances`.
+Use [acorn clear issue](cli/commands.md#clear-issue) to withdraw an exact
+amount from a single mint and CMU. The wallet records the outgoing transfer
+and retains change. Check history before repeating an interrupted export.
 
 This is experimental software. Use test units only until acceptance recovery,
 spending, security review, and release hardening are complete.
