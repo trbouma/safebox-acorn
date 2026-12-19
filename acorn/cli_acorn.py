@@ -2294,8 +2294,7 @@ def clear_issue(amount, mint, unit, keyset, json_output, timings):
     async def withdraw():
         wallet = Acorn(nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
                        mints=MINTS, logging_level=LOGGING_LEVEL)
-        async with withdrawal_session(wallet):
-            await measure("load_wallet", wallet.load_data(load_cash=False))
+        async with withdrawal_session(wallet, load_wallet=True):
             async with prefetch_keysets(wallet, mint, unit):
                 return await wallet.export_clear_token(
                     mint=mint, unit=unit, amount=amount, keyset=keyset
@@ -2337,8 +2336,7 @@ def clear_accept(event_id, paste_token, timings, json_output):
             nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
             mints=MINTS, logging_level=LOGGING_LEVEL,
         )
-        async with withdrawal_session(wallet):
-            await measure("load_wallet", wallet.load_data(load_cash=False))
+        async with withdrawal_session(wallet, load_wallet=True):
             if token is None:
                 return await measure("accept_receipt", wallet.accept_pending_clear_receipt(event_id))
 

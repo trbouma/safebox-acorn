@@ -1264,7 +1264,8 @@ class Acorn:
             "advisory": "NIP-09 deletion requests are advisory; relay retention behavior can vary.",
         }
    
-    async def load_data(self, force_profile_creation: bool=False, *, load_cash: bool=True):
+    async def load_data(self, force_profile_creation: bool=False, *, load_cash: bool=True,
+                        _wallet_info: str | None = None):
         self.logger.debug(f"load data. Force profile creation {force_profile_creation}")
 
         try:
@@ -1276,7 +1277,9 @@ class Acorn:
                 self.acorn_tags = wallet_config
             else:
                 #FIXME get rid of this eventually
-                wallet_info = await self.get_wallet_info(label="wallet")
+                wallet_info = _wallet_info
+                if wallet_info is None:
+                    wallet_info = await self.get_wallet_info(label="wallet")
                 if wallet_info is None:
                     if force_profile_creation:
                         self.logger.info("op=load_data status=create_profile_on_missing_data relay=%s", self.home_relay)
@@ -4941,6 +4944,10 @@ class Acorn:
             stage = "unlock" if label_info == "FALSE" else "lock"
         elif label == PROOF_PERSISTENCE_PREFLIGHT_LABEL:
             stage = "preflight"
+        elif label == CLEAR_RECEIPTS_LABEL:
+            stage = "receipt"
+        elif label == PENDING_SWAPS_LABEL:
+            stage = "pending"
 
         def timing(part):
             return stage_time(f"{stage}_{part}" if stage else None)
@@ -4995,6 +5002,7 @@ class Acorn:
             relay: {"readable": False, "canonical": False}
             for relay in write_relays
         }
+        decrypted = False
         if verify:
             deadline = monotonic() + max(0.5, float(verify_timeout))
             verify_filter = self._record_lookup_filter(
@@ -5023,10 +5031,15 @@ class Acorn:
                             str(each.id) == str(n_msg.id)
                             for each in observed
                         )
-                        verification[relay]["canonical"] = bool(
-                            canonical
-                            and str(canonical[0].id) == str(n_msg.id)
-                        )
+                        matches = bool(canonical and str(canonical[0].id) == str(n_msg.id))
+                        if (matches and current_connection(self) and write_relays == [self.home_relay]
+                                and record_kind == 37375
+                                and label in (WALLET_LOCK_LABEL, PENDING_SWAPS_LABEL, CLEAR_RECEIPTS_LABEL)):
+                            # Verify the decrypted canonical relay response itself.
+                            decoded = my_enc.decrypt(canonical[0].content, self.pubkey_hex)
+                            decrypted = decoded == label_info
+                            matches = decrypted
+                        verification[relay]["canonical"] = matches
                     except TimeoutError:
                         verification[relay]["error"] = (
                             "canonical readback query timed out"
@@ -5061,6 +5074,7 @@ class Acorn:
             "kind": int(record_kind),
             "label_hash": label_name_hash,
             "relays": write_relays,
+            **({"confirmed_at": created_at} if decrypted else {}),
             "verified": bool(verify),
             "verification": verification,
         }
@@ -5126,6 +5140,8 @@ class Acorn:
             )
             if label == WALLET_LOCK_LABEL:
                 raise RuntimeError("Cannot decrypt wallet lock") from exc
+            if label in (PENDING_SWAPS_LABEL, CLEAR_RECEIPTS_LABEL):
+                raise RuntimeError("Cannot decrypt wallet recovery journal") from exc
             return None
 
         return decrypt_content
@@ -5621,6 +5637,33 @@ class Acorn:
     async def check_lock(self):
         return bool((await self._read_wallet_lock())["active"])
 
+    async def _load_clear_wallet_and_lock(self):
+        """Read both coordinates only after acquiring the process mutex."""
+        labels = [self._record_label_hash(name) for name in ("wallet", WALLET_LOCK_LABEL)]
+        filters = [self._record_lookup_filter(label, 37375)[0] for label in labels]
+        try:
+            async with self._bounded_pool([self.home_relay]) as client:
+                events = await _bounded_client_query(client, filters)
+        except ACCESS_ERRORS:
+            raise
+        except Exception:
+            events = []  # Retry unsupported combined queries individually.
+        matches = {}
+        for event in self._canonical_record_events(events):
+            tag = self._record_event_tag(event, "d")
+            if event.kind == 37375 and event.pub_key == self.pubkey_hex and tag in labels:
+                matches[tag] = event
+        decryptor = NIP44Encrypt(self.k)
+        profile = matches.get(labels[0])
+        raw = decryptor.decrypt(profile.content, self.pubkey_hex) if profile else None
+        await self.load_data(load_cash=False, _wallet_info=raw)
+        lease = matches.get(labels[1])
+        if lease is None:
+            return await self._read_wallet_lock()
+        value = decryptor.decrypt(lease.content, self.pubkey_hex)
+        return {**self._parse_wallet_lock(value), "event_id": str(lease.id),
+                "created_at": self._event_timestamp(lease)}
+
     async def acquire_lock(self, attempts=30):
         start_wait = monotonic()
         actor = self._lock_actor()
@@ -5659,7 +5702,12 @@ class Acorn:
         token = secrets.token_hex(16)
         try:
             for attempt in range(1, attempts + 1):
-                lock_state = await measure("lock_read", self._read_wallet_lock())
+                connection = current_connection(self)
+                if connection and connection.load_wallet:
+                    connection.load_wallet = False
+                    lock_state = await measure("load_wallet", self._load_clear_wallet_and_lock())
+                else:
+                    lock_state = await measure("lock_read", self._read_wallet_lock())
                 if not lock_state["active"]:
                     now = int(time())
                     lock_value = json.dumps({
@@ -5669,7 +5717,6 @@ class Acorn:
                         "acquired_at": now,
                         "expires_at": now + WALLET_LOCK_LEASE_SECONDS,
                     }, separators=(",", ":"))
-                    connection = current_connection(self)
                     before_write = connection.socket if connection else None
                     write_started = monotonic()
                     result = await self.set_wallet_info(
@@ -5678,7 +5725,10 @@ class Acorn:
                         verify=True,
                         **self._lock_write_options(lock_state),
                     )
-                    observed = await measure("lock_confirm", self._read_wallet_lock())
+                    if connection and result and "confirmed_at" in result:
+                        observed = {**self._parse_wallet_lock(lock_value), "event_id": result["event_id"]}
+                    else:
+                        observed = await measure("lock_confirm", self._read_wallet_lock())
                     if observed.get("active") and observed.get("token") == token:
                         self._lock_acquired_at = monotonic()
                         if (connection and before_write is not None
@@ -5716,21 +5766,21 @@ class Acorn:
             raise
        
 
-    def _same_second_release(self, state):
-        """Prepare at most one publishable release for this exact owned lease."""
+    def _same_second_replacement(self, state, label, value):
+        """Prepare one encrypted replacement that sorts ahead of this record."""
         stamp = state.get("created_at")
         lease_id = state.get("event_id")
         # Spurline and Acorn both order tied records by ascending event ID.
-        # Fresh independent NIP-44 encryptions keep the ordinary FALSE format.
+        # Each candidate uses an independent NIP-44 encryption.
         # Bound local work and sign only the candidate we intend to publish.
         encryptor = NIP44Encrypt(self.k)
-        tags = [["d", self._record_label_hash(WALLET_LOCK_LABEL)]]
+        tags = [["d", self._record_label_hash(label)]]
         for _ in range(64):
             if int(time()) != stamp:
                 break
             event = Event(
                 kind=37375, pub_key=self.pubkey_hex, created_at=stamp, tags=tags,
-                content=encryptor.encrypt("FALSE", to_pub_k=self.pubkey_hex),
+                content=encryptor.encrypt(value, to_pub_k=self.pubkey_hex),
             )
             if event.id < lease_id:
                 event.sign(self.privkey_hex)
@@ -5749,7 +5799,7 @@ class Acorn:
         event = None
         if stamp == now:
             with stage_time("unlock_tiebreak"):
-                event = self._same_second_release(state)
+                event = self._same_second_replacement(state, WALLET_LOCK_LABEL, "FALSE")
         if event is not None:
             try:
                 with stage_time("unlock_publish"):
@@ -7465,7 +7515,8 @@ class Acorn:
         try:
             await self.acquire_lock()
             lock_acquired = True
-            raw_receipts = await self.get_wallet_info(CLEAR_RECEIPTS_LABEL)
+            read = self._clear_journal_read()
+            raw_receipts = await self.get_wallet_info(CLEAR_RECEIPTS_LABEL, **read)
             try:
                 receipts = json.loads(raw_receipts) if raw_receipts else []
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -7502,11 +7553,16 @@ class Acorn:
                     ),
                 }
                 receipts.append(existing)
-                await self.set_wallet_info(
-                    CLEAR_RECEIPTS_LABEL,
-                    json.dumps(receipts, separators=(",", ":")),
-                    verify=True,
-                )
+                value = json.dumps(receipts, separators=(",", ":"))
+                verified = await self._write_clear_journal(CLEAR_RECEIPTS_LABEL, value, read)
+                connection = current_connection(self)
+                if verified and connection and outer_kind == 0 and self._lock_depth > 1:
+                    # Only the immediately following accept on this task and lease
+                    # can use the just-decrypted, canonical pending journal.
+                    connection.staged_receipt = (
+                        event_id, asyncio.current_task(), self._lock_token, connection.socket,
+                        monotonic(), value, read,
+                    )
             return existing
         finally:
             if lock_acquired:
@@ -7719,10 +7775,17 @@ class Acorn:
             field="event_id",
         )[0]
         lock_acquired = False
+        resources = contextlib.AsyncExitStack()
         try:
             await self.acquire_lock()
             lock_acquired = True
-            raw_receipts = await measure("receipt_read", self.get_wallet_info(CLEAR_RECEIPTS_LABEL))
+            connection = current_connection(self)
+            staged = connection.take_receipt(normalized_id) if connection else None
+            if staged is None:
+                read = self._clear_journal_read()
+                raw_receipts = await measure("receipt_read", self.get_wallet_info(CLEAR_RECEIPTS_LABEL, **read))
+            else:
+                raw_receipts, read = staged
             try:
                 receipts = json.loads(raw_receipts) if raw_receipts else []
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -7778,9 +7841,16 @@ class Acorn:
             if amount <= 0 or amount != int(receipt.get("amount") or 0):
                 raise ValueError("Clear receipt amount does not match its token")
 
+            # Keep mint lookups scoped to a validated, pending receipt.
+            lookup = None
+            if current_connection(self) and getattr(self, "_lock_token", None):
+                lookup = await resources.enter_async_context(
+                    withdrawal_mint.prefetch_keysets(self, mint, unit)
+                )
+            snapshot_records = await measure("load_clear", self._load_clear_proof_state())
             proof_records = [
                 record
-                for record in await measure("load_clear", self._load_clear_proof_state())
+                for record in snapshot_records
                 if normalized_id in record["state"].source_receipts
             ]
             if proof_records:
@@ -7812,6 +7882,8 @@ class Acorn:
                         unit,
                         CLEAR_RECEIPT_RECOVERY_TIMEOUT_SECONDS,
                     )
+                    # Delayed visibility invalidates the earlier display baseline.
+                    snapshot_records = None
                     proof_records = await measure("relay_recovery", self._wait_for_clear_receipt_proof_state(
                         normalized_id,
                         mint=mint,
@@ -7852,14 +7924,24 @@ class Acorn:
                     ))
                     await measure("complete_swap", self._complete_pending_swap())
                     proof_event_ids = [str(proof_result["event_id"])]
+                    snapshot_records = [*snapshot_records, {
+                        "event_id": proof_event_ids[0],
+                        "state": ClearProofState(mint=mint, unit=unit, proofs=refreshed_proofs,
+                                                 source_receipts=[normalized_id]),
+                    }]
             if sum(int(proof.amount) for proof in refreshed_proofs) != amount:
                 raise RuntimeError("Stored Clear proof amount does not match its receipt")
             for proof in refreshed_proofs:
                 self.known_mints[str(proof.id)] = mint
 
-            history_entries = await measure("history_read", self.get_clear_transaction_history(
-                operation="accept"
-            ))
+            # A newly journaled paste with a direct successful mint swap
+            # cannot have completed this credit before. Restores, retries and
+            # relay recovery still need the append-only deduplication scan.
+            history_entries = []
+            if staged is None or proof_records or lookup is None or not lookup.fresh_swap:
+                history_entries = await measure(
+                    "history_read", self.get_clear_transaction_history(operation="accept")
+                )
             history_result = next(
                 (
                     entry
@@ -7878,6 +7960,7 @@ class Acorn:
                     memo=str(receipt.get("comment") or ""),
                     created=proof_event_ids,
                     source_event=normalized_id,
+                    snapshot_records=snapshot_records,
                     counterparty=str(receipt.get("sender_pubkey") or ""),
                     verify=True,
                 ))
@@ -7896,10 +7979,8 @@ class Acorn:
                 }
             )
             receipts[receipt_index] = accepted_receipt
-            await measure("receipt_save", self.set_wallet_info(
-                CLEAR_RECEIPTS_LABEL,
-                json.dumps(receipts, separators=(",", ":")),
-                verify=True,
+            await measure("receipt_save", self._write_clear_journal(
+                CLEAR_RECEIPTS_LABEL, json.dumps(receipts, separators=(",", ":")), read,
             ))
             return {
                 "status": "OK",
@@ -7913,8 +7994,11 @@ class Acorn:
                 "history_event_id": str(history_result.get("event_id") or ""),
             }
         finally:
-            if lock_acquired:
-                await self.release_lock()
+            try:
+                await resources.aclose()
+            finally:
+                if lock_acquired:
+                    await self.release_lock()
 
     @staticmethod
     def _clear_swap_reports_spent_inputs(exc: BaseException) -> bool:
@@ -10849,7 +10933,9 @@ class Acorn:
 
     async def _confirm_withdrawal_owner(self, token):
         state = await measure("preflight_owner", self._read_wallet_lock())
-        if not state.get("active") or state.get("token") != token:
+        if (not state.get("active") or state.get("token") != token
+                or (getattr(self, "_lease_event_id", None)
+                    and state.get("event_id") != self._lease_event_id)):
             raise RuntimeError("Clear withdrawal lease lost before swap")
 
     async def _withdrawal_preflight(self):
@@ -13612,8 +13698,68 @@ class Acorn:
         )
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    async def _load_pending_swaps(self) -> List[dict]:
-        raw = await self.get_wallet_info(label=PENDING_SWAPS_LABEL)
+    def _clear_journal_read(self):
+        """Capture ordering metadata only inside an owned CLI lease."""
+        if (current_connection(self) and getattr(self, "_lock_token", None)
+                and self._lock_owner == self._lock_actor()):
+            return {"_metadata": {}}
+        return {}
+
+    async def _write_clear_journal(self, label, value, read):
+        """Verify a journal update against its immediately preceding read."""
+        prior = read.get("_metadata", {})
+        if "created_at" not in prior:
+            if label == CLEAR_RECEIPTS_LABEL:
+                await self.set_wallet_info(label, value, verify=True)
+            else:
+                await self.set_wallet_info(label=label, label_info=value, verify=True)
+            return False
+        stamp = prior["created_at"]
+        if not self._clear_journal_read():
+            raise RuntimeError("Clear journal requires an owned lease")
+        if stamp is not None and stamp >= int(time()):
+            stage = "pending" if label == PENDING_SWAPS_LABEL else "receipt"
+            with stage_time(stage + "_tiebreak"):
+                event = self._same_second_replacement(prior, label, value)
+            if event is not None:
+                try:
+                    with stage_time(stage + "_publish"):
+                        async with self._client_pool([self.home_relay]) as client:
+                            client.publish(event)
+                except RelayRejectedError:
+                    pass
+                else:
+                    observed = {}
+                    decoded = await measure(stage + "_verify", self.get_wallet_info(
+                        label=label, _metadata=observed,
+                    ))
+                    if observed.get("event_id") == event.id and decoded == value:
+                        prior.update(observed)
+                        return True
+                    if observed.get("event_id") != prior["event_id"]:
+                        raise RuntimeError("Clear journal changed during replacement")
+            await measure(stage + "_timestamp_wait", self._record_timestamp_after(
+                stamp, monotonic() + RELAY_VERIFY_TIMEOUT_SECONDS,
+            ))
+            observed = {}
+            decoded = await self.get_wallet_info(label=label, _metadata=observed)
+            if event is not None and observed.get("event_id") == event.id and decoded == value:
+                prior.update(observed)
+                return True
+            if observed.get("event_id") != prior["event_id"]:
+                raise RuntimeError("Clear journal changed before retry")
+            await self._confirm_withdrawal_owner(self._lock_token)
+        result = await self.set_wallet_info(
+            label=label, label_info=value, verify=True,
+            preflight_existing=False, previous_created_at=stamp,
+        )
+        if result and "confirmed_at" in result:
+            prior.update(created_at=result["confirmed_at"], event_id=result["event_id"])
+            return True
+        return False
+
+    async def _load_pending_swaps(self, **read) -> List[dict]:
+        raw = await self.get_wallet_info(label=PENDING_SWAPS_LABEL, **read)
         if not raw:
             return []
         try:
@@ -13630,7 +13776,9 @@ class Acorn:
             )
         return loaded
 
-    async def _save_pending_swaps(self, entries: List[dict], *, before_submission: bool = True) -> None:
+    async def _save_pending_swaps(
+        self, entries: List[dict], *, before_submission: bool = True, read=None,
+    ) -> None:
         error_type = RetryablePreSwapError if before_submission else AmbiguousSwapError
         phase_message = (
             "before submission. The swap was not submitted."
@@ -13638,11 +13786,11 @@ class Acorn:
             "after swap submission. Recovery journal cleanup remains unresolved; do not resubmit inputs."
         )
         try:
-            await self.set_wallet_info(
-                label=PENDING_SWAPS_LABEL,
-                label_info=json.dumps(entries, separators=(",", ":"), sort_keys=True),
-                verify=True,
-            )
+            if await self._write_clear_journal(
+                PENDING_SWAPS_LABEL, json.dumps(entries, separators=(",", ":"), sort_keys=True),
+                read or {},
+            ):
+                return  # Canonical event and decrypted contents already verified.
         except Exception as exc:
             raise error_type(
                 "Pending mint swap recovery state could not be published and "
@@ -13665,8 +13813,9 @@ class Acorn:
         ) from readback_error
 
     async def _upsert_pending_swap(self, entry: dict) -> None:
+        read = self._clear_journal_read()
         try:
-            pending = await self._load_pending_swaps()
+            pending = await self._load_pending_swaps(**read)
         except AmbiguousSwapError:
             raise
         except Exception as exc:
@@ -13680,17 +13829,18 @@ class Acorn:
             if str(existing.get("id") or "") != str(entry.get("id") or "")
         ]
         pending.append(entry)
-        await self._save_pending_swaps(pending)
+        await self._save_pending_swaps(pending, read=read)
 
     async def _remove_pending_swap(self, intent_id: str) -> None:
-        pending = await self._load_pending_swaps()
+        read = self._clear_journal_read()
+        pending = await self._load_pending_swaps(**read)
         remaining = [
             entry
             for entry in pending
             if str(entry.get("id") or "") != str(intent_id)
         ]
         if remaining != pending:
-            await self._save_pending_swaps(remaining, before_submission=False)
+            await self._save_pending_swaps(remaining, before_submission=False, read=read)
 
     async def _retire_rejected_swap(self, intent: dict, rejection: str) -> None:
         """Persist the definitive rejection before removing its recovery intent."""
@@ -13744,37 +13894,42 @@ class Acorn:
             for keyset_id in dict.fromkeys(str(each) for each in keyset_ids):
                 response = await client.get(f"{mint}/v1/keys/{keyset_id}")
                 response.raise_for_status()
-                payload = response.json()
-                keysets = payload.get("keysets") if isinstance(payload, dict) else None
-                if not isinstance(keysets, list):
-                    raise RuntimeError("Mint key response keysets was not a list")
-                matching = next(
-                    (
-                        candidate
-                        for candidate in keysets
-                        if isinstance(candidate, dict)
-                        and str(candidate.get("id") or "") == keyset_id
-                    ),
-                    keysets[0] if len(keysets) == 1 else None,
-                )
-                if not isinstance(matching, dict) or not isinstance(
-                    matching.get("keys"), dict
-                ):
-                    raise RuntimeError(
-                        f"Mint key response did not contain keyset {keyset_id}"
-                    )
-                keys = matching["keys"]
-                for denomination, serialized_key in keys.items():
-                    try:
-                        public_key = PublicKey()
-                        public_key.deserialize(unhexlify(serialized_key))
-                    except (RuntimeError, ValueError, TypeError) as exc:
-                        raise RuntimeError(
-                            "Mint keyset contains an invalid public key for "
-                            f"denomination {denomination}"
-                        ) from exc
-                keys_by_keyset[keyset_id] = keys
+                keys_by_keyset[keyset_id] = self._validated_swap_keys(response.json(), keyset_id)
         return keys_by_keyset
+
+    @staticmethod
+    def _validated_swap_keys(payload, keyset_id, *, unit=None):
+        keysets = payload.get("keysets") if isinstance(payload, dict) else None
+        if not isinstance(keysets, list):
+            raise RuntimeError("Mint key response keysets was not a list")
+        matching = next(
+            (
+                candidate
+                for candidate in keysets
+                if isinstance(candidate, dict)
+                and str(candidate.get("id") or "") == keyset_id
+            ),
+            keysets[0] if unit is None and len(keysets) == 1 else None,
+        )
+        if not isinstance(matching, dict) or not isinstance(
+            matching.get("keys"), dict
+        ):
+            raise RuntimeError(
+                f"Mint key response did not contain keyset {keyset_id}"
+            )
+        if unit is not None and matching.get("unit", unit) != unit:
+            raise RuntimeError("Mint returned keys for another Clear unit")
+        keys = matching["keys"]
+        for denomination, serialized_key in keys.items():
+            try:
+                public_key = PublicKey()
+                public_key.deserialize(unhexlify(serialized_key))
+            except (RuntimeError, ValueError, TypeError) as exc:
+                raise RuntimeError(
+                    "Mint keyset contains an invalid public key for "
+                    f"denomination {denomination}"
+                ) from exc
+        return keys
 
     async def _unblind_swap_recovery(
         self,
@@ -13783,6 +13938,7 @@ class Acorn:
         returned_outputs: Sequence[dict],
         signatures: Sequence[dict],
         timeout: httpx.Timeout,
+        prepared_keys: dict | None = None,
     ) -> List[Proof]:
         if len(returned_outputs) != len(signatures):
             raise AmbiguousSwapError(
@@ -13802,7 +13958,7 @@ class Acorn:
                 "Keep the recovery state and retry later."
             )
         keyset_ids = [str(signature.get("id") or "") for signature in signatures]
-        keys_by_keyset = await self._swap_output_keys(
+        keys_by_keyset = prepared_keys or await self._swap_output_keys(
             mint=normalize_mint_url(str(intent["mint"])),
             keyset_ids=keyset_ids,
             timeout=timeout,
@@ -13927,7 +14083,6 @@ class Acorn:
         if not incoming_swap_proofs:
             raise RuntimeError("No proofs supplied for swap")
 
-        await measure("relay_preflight", self._preflight_proof_persistence())
         self._active_swap_intent_id = None
 
         headers = {"Content-Type": "application/json"}
@@ -13940,8 +14095,13 @@ class Acorn:
 
         keyset_url = f"{mint_base}/v1/keysets"
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await measure("mint_keysets", client.get(keyset_url, headers=headers))
+            lookup = await withdrawal_mint.take_lookup(self, mint_base, unit)
+            if lookup is None:
+                await measure("relay_preflight", self._preflight_proof_persistence())
+            session = (contextlib.nullcontext(lookup.client) if lookup is not None
+                       else httpx.AsyncClient(timeout=timeout))
+            async with session as client:
+                response = await withdrawal_mint.keysets(lookup, client, keyset_url, headers)
                 response.raise_for_status()
                 payload = response.json()
         except httpx.TransportError as exc:
@@ -13996,7 +14156,8 @@ class Acorn:
             unit=normalized_unit,
         )
         try:
-            pending = await measure("pending_read", self._load_pending_swaps())
+            pending_read = self._clear_journal_read() if lookup is not None else {}
+            pending = await measure("pending_read", self._load_pending_swaps(**pending_read))
         except AmbiguousSwapError:
             raise
         except Exception as exc:
@@ -14004,6 +14165,12 @@ class Acorn:
                 "Pending mint swap recovery state could not be checked before "
                 "submission. The swap was not submitted."
             ) from exc
+        checked_lease = False
+        if lookup is not None and pending:
+            await measure("relay_preflight", self._withdrawal_preflight())
+            checked_lease = True
+        if pending:
+            pending_read = {}  # Rejection cleanup may rewrite this journal.
         rejected_match = None
         for entry in pending:
             if entry.get("status") == "rejected":
@@ -14096,11 +14263,16 @@ class Acorn:
             )
 
         try:
-            keys_by_keyset = await measure("mint_keys", self._swap_output_keys(
-                mint=mint_base,
-                keyset_ids=[keyset],
-                timeout=timeout,
-            ))
+            if lookup is not None and lookup.keys is not None:
+                keys_by_keyset = {keyset: self._validated_swap_keys(
+                    lookup.keys.json(), keyset, unit=normalized_unit,
+                )}
+            else:
+                keys_by_keyset = await measure("mint_keys", self._swap_output_keys(
+                    mint=mint_base,
+                    keyset_ids=[keyset],
+                    timeout=timeout,
+                ))
             for amount in powers_of_2:
                 if not keys_by_keyset[keyset].get(str(int(amount))):
                     raise RuntimeError(
@@ -14133,7 +14305,16 @@ class Acorn:
             "outputs": restore_outputs,
             "recovery": recovery,
         }
-        await measure("pending_save", self._upsert_pending_swap(intent))
+        if lookup is not None and not checked_lease:
+            # Refresh ownership after any slow public key lookup. If a marker
+            # was needed, the earlier journal read may belong to another socket.
+            preflight = await measure("relay_preflight", self._withdrawal_preflight())
+            if not preflight or preflight.get("relay_event_id") != getattr(self, "_lease_event_id", None):
+                pending_read = {}
+        if pending_read:
+            await measure("pending_save", self._save_pending_swaps([intent], read=pending_read))
+        else:
+            await measure("pending_save", self._upsert_pending_swap(intent))
         self.logger.info(
             "op=swap_recovery status=prepared intent=%s mint=%s outputs=%s amount=%s",
             intent_id,
@@ -14148,7 +14329,9 @@ class Acorn:
             "outputs": blinded_messages,
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            session = (contextlib.nullcontext(lookup.client) if lookup is not None
+                       else httpx.AsyncClient(timeout=timeout))
+            async with session as client:
                 response = await measure("mint_swap", client.post(
                     swap_url,
                     json=request_payload,
@@ -14176,6 +14359,7 @@ class Acorn:
                 returned_outputs=restore_outputs,
                 signatures=signatures,
                 timeout=timeout,
+                prepared_keys=keys_by_keyset if lookup is not None else None,
             ))
         except httpx.HTTPStatusError as exc:
             if 400 <= exc.response.status_code < 500:
@@ -14212,6 +14396,9 @@ class Acorn:
                 "be finalized. Encrypted recovery state remains on the relay."
             ) from exc
 
+        else:
+            if lookup is not None:
+                lookup.fresh_swap = True
         self._active_swap_intent_id = intent_id
         return refreshed
     

@@ -478,6 +478,23 @@ same token follows the existing pending or accepted receipt path. The
 accepted journal entry omits bearer material. The hidden prompt precedes
 timing collection so operator input time is excluded.
 
+During CLI acceptance, only the next call for the same receipt, task,
+lease and open socket may reuse a newly verified staging readback. This
+handoff expires after one second. An intervening relay operation or a
+disconnect discards it. Existing receipts are read normally.
+
+After validating the receipt, Acorn fetches public mint metadata while
+reading the Clear proof records. The fresh swap reuses the connection
+and validated output keys for that mint, unit and keyset. Restore still
+loads keys independently. A matching verified lease can satisfy relay
+preflight as described below. Before submission the encrypted recovery
+intent must be canonical and its decrypted contents must match. Stale
+sessions use the marker and a fresh recovery journal read.
+
+For a normal acceptance the display snapshot uses the loaded proof records
+plus the verified new proof event. Recovery after delayed relay visibility
+discards the earlier baseline and refreshes the snapshot from the relay.
+
 A Clear mint can atomically consume receipt inputs before the relay exposes the
 replacement proof event written by the accepting Acorn. A later acceptance
 attempt may therefore load no replacement state and receive `proof is already
@@ -561,9 +578,13 @@ partitioned-relay behavior therefore remains a release-hardening concern.
 
 ### Clear withdrawal timing and relay preflight
 
-During a Clear withdrawal, the lock read also supplies the previous record’s
-timestamp for the next verified write. Acquisition still confirms the decrypted
-ownership token. A corrupt lock blocks acquisition.
+The issue and accept commands request the wallet profile and lease together
+under the process mutex. They select the canonical record separately for
+each private label, wallet author and kind. A missing record requires a
+separate lookup. The lease read also supplies the previous timestamp for
+the next verified write. Acorn decrypts the canonical readback and compares
+the entire lease, including its ownership token. A corrupt lock blocks
+acquisition. The later preflight checks ownership again before spending.
 
 In Clear withdrawal and CLI acceptance sessions Acorn checks the active
 lease token, actor and exact acquired event ID before release. If the clock
@@ -572,7 +593,11 @@ at that timestamp. Both Spurline and Acorn select the lowest event ID on a
 tie. Acorn tries up to 64 fresh encryptions locally, signs and publishes
 only a winning candidate, then reads back the exact canonical release.
 The event kind, private label and payload remain compatible with older
-clients. Acquisition and ordinary record writes still require a later second.
+clients. The same ordering rule applies to Clear receipt and pending swap
+journals under the owned CLI lease. Journal updates require the exact event
+ID and matching decrypted contents. Before retrying a rejected or ignored
+tie at a later timestamp, Acorn checks the prior journal identity and lease.
+Acquisition and ordinary record writes still require a later second.
 
 If no candidate wins, the relay explicitly rejects it or the old lease is
 still canonical, Acorn waits for a later timestamp and checks the original
@@ -683,3 +708,23 @@ documented in the
 [Interrupted Swap Recovery Milestone](INTERRUPTED-SWAP-RECOVERY-MILESTONE-2026-08-25.md).
 It preserves the observed failure sequence, the NUT-09 recovery invariant,
 verification evidence, and the remaining operational boundaries.
+
+### Phase 9 Clear acceptance timing
+
+For a new pasted token, Acorn can omit the accept-history search only when
+the same task consumes the verified staged journal under the same lease and
+socket, no matching replacement records exist, and a new mint swap succeeds
+directly. The lookup records success only after unblinding. Pending receipt
+retries, restored swaps and delayed proof recovery retain the history search.
+The proof read, durable pending swap, verified proof publication, history
+write, snapshot and final receipt verification remain in place.
+
+Compare the sum of the two CLI timing totals with a separate wall clock.
+Nested times overlap. Receipt and pending journal publish and verification
+times accumulate across writes. In six local pairs with 140 prior receipts
+and simulated network delays, the median fell from 1,971 to 1,895 ms.
+One live Satellite Share pair against the existing Spurline deployment
+measured 814.45 ms for issue and 1,128.50 ms for acceptance. The two Poetry
+processes and private token handoff took 3,568 ms overall. Neither lease
+acquisition had to wait for the next second. Connection time, journal size
+and timestamp waits vary, so this is a sample, not a latency guarantee.

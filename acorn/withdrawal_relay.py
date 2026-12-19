@@ -1,8 +1,9 @@
-"""One home-relay WebSocket per Clear withdrawal, with Stroma handling Nostr."""
+"""One home-relay WebSocket per Clear issue or acceptance, with Stroma handling Nostr."""
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
+from time import monotonic
 
 import aiohttp
 from stroma import ClientPool, RelayClient, RelayError
@@ -14,7 +15,7 @@ _current = ContextVar("withdrawal_relay", default=None)
 
 
 @asynccontextmanager
-async def withdrawal_session(wallet):
+async def withdrawal_session(wallet, *, load_wallet=False):
     """Nested calls share only the same wallet's home connection."""
     current = _current.get()
     if current is not None and current.wallet is wallet:
@@ -22,6 +23,7 @@ async def withdrawal_session(wallet):
         return
     async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
         connection = _Connection(wallet, session)
+        connection.load_wallet = load_wallet
         token = _current.set(connection)
         try:
             yield
@@ -54,9 +56,23 @@ class _Connection:
         self.session = session
         self.socket = None
         self.verified_lease = None
+        self.staged_receipt = None
         self.lock = asyncio.Lock()
 
+    def take_receipt(self, event_id):
+        staged, self.staged_receipt = self.staged_receipt, None
+        if staged is None:
+            return None
+        receipt_id, task, token, socket, when, value, read = staged
+        if (receipt_id == event_id and task is asyncio.current_task()
+                and token and token == self.wallet._lock_token
+                and socket is not None and socket is self.socket and not socket.closed
+                and monotonic() - when < 1):
+            return value, read
+        return None
+
     async def disconnect(self):
+        self.staged_receipt = None
         socket, self.socket = self.socket, None
         if socket is not None:
             with suppress(aiohttp.ClientError, OSError, TimeoutError):
@@ -77,6 +93,7 @@ class _Connection:
         # One reader at a time. A successful required-AUTH operation establishes
         # the gate only for this socket. Reconnects always use the original policy.
         async with self.lock:
+            self.staged_receipt = None
             policy = options(self.wallet, self.url)
             try:
                 async with asyncio.timeout(timeout):

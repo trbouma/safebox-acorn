@@ -1,4 +1,4 @@
-"""Overlap public mint reads with a single CLI withdrawal's relay work."""
+"""Overlap public mint reads with a single Clear operation's relay work."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -24,6 +24,7 @@ class _Lookup:
         self.keys = None
         self.response = None
         self.used = False
+        self.fresh_swap = False
         self.task = asyncio.create_task(self.fetch())
 
     async def fetch(self):
@@ -54,7 +55,7 @@ async def prefetch_keysets(wallet, mint, unit):
         lookup = _Lookup(wallet, normalize_mint_url(mint), unit, client)
         token = _pending.set(lookup)
         try:
-            yield
+            yield lookup
         finally:
             _pending.reset(token)
             lookup.task.cancel()

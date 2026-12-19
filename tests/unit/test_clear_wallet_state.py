@@ -592,7 +592,8 @@ async def test_malformed_clear_proof_event_fails_without_changing_cash_state():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encoding", ["auto", "cashuA"])
-async def test_accept_pending_clear_receipt_refreshes_into_separate_state(encoding):
+@pytest.mark.parametrize("swap", ["pending", "fresh", "restored"])
+async def test_accept_pending_clear_receipt_refreshes_into_separate_state(encoding, swap, monkeypatch):
     acorn = wallet()
     acorn.known_mints = {}
     acorn.acquire_lock = AsyncMock()
@@ -635,11 +636,28 @@ async def test_accept_pending_clear_receipt_refreshes_into_separate_state(encodi
         return_value={"event_id": "f" * 64, "verified": True}
     )
     cash_proofs = list(acorn.proofs)
+    if swap != "pending":
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        @asynccontextmanager
+        async def lookup(*args):
+            yield SimpleNamespace(fresh_swap=swap == "fresh")
+
+        acorn._lock_token = "lease"
+        connection = SimpleNamespace(take_receipt=lambda ignored: (json.dumps(receipts), {}))
+        monkeypatch.setattr(acorn_module, "current_connection", lambda wallet: connection)
+        monkeypatch.setattr(acorn_module.withdrawal_mint, "prefetch_keysets", lookup)
 
     result = await acorn.accept_pending_clear_receipt(event_id)
+    assert acorn.get_clear_transaction_history.await_count == (0 if swap == "fresh" else 1)
 
     assert result["accepted"] is True
     assert result["amount"] == 25
+    acorn._load_clear_proof_state.assert_awaited_once()
+    records = acorn.add_clear_transaction_history.await_args.kwargs["snapshot_records"]
+    assert len(records) == 1 and records[0]["state"].proofs == [refreshed]
+    assert records[0]["event_id"] == "e"*64
     acorn.swap_proofs.assert_awaited_once_with(
         decode_cashu_token(token).get_proofs(),
         mint_base="https://clear.example",
@@ -780,6 +798,7 @@ async def test_accept_pending_clear_receipt_recovers_after_delayed_relay_visibil
     acorn.swap_proofs.assert_awaited_once()
     acorn.add_clear_proof_event.assert_not_awaited()
     acorn.add_clear_transaction_history.assert_awaited_once()
+    assert acorn.add_clear_transaction_history.await_args.kwargs["snapshot_records"] is None
     assert written[0][0]["status"] == "accepted"
     assert "token" not in written[0][0]
 

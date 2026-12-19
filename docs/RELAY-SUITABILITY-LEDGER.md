@@ -110,8 +110,9 @@ limits, authentication requirements, or infrastructure at any time.
 ### Timestamp compatibility
 
 Verified Acorn record replacements normally require a later timestamp.
-Clear lease release can use a lower event ID in the same second when
-canonical readback confirms the exact release. See the
+Clear lease release and CLI receipt and swap journal updates can use a
+lower event ID in the same second when canonical readback confirms the
+exact replacement. See the
 [Clear lease rules](PROOF-STATE-RELAY-CONSISTENCY.md#clear-withdrawal-timing-and-relay-preflight).
 Acorn now waits for wall-clock time to advance instead of creating a future-dated
 replacement. Preflight and timestamp waiting share the configured verification

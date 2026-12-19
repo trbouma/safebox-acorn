@@ -1634,10 +1634,9 @@ def test_clear_issue_cli(monkeypatch, tmp_path):
         def __init__(self, **kwargs):
             self.home_relay = kwargs["home_relay"]
 
-        async def load_data(self, *, load_cash):
-            assert load_cash is False
-
         async def export_clear_token(self, **kwargs):
+            from acorn.withdrawal_relay import current_connection
+            assert current_connection(self).load_wallet
             calls.append(kwargs)
             return {"token": "cashuBfixture", "amount": 1}
 
@@ -1658,10 +1657,9 @@ def test_clear_issue_cli(monkeypatch, tmp_path):
     assert timed.exit_code == 0
     assert json.loads(timed.stdout) == {"token": "cashuBfixture", "amount": 1}
     durations = json.loads(timed.stderr)["timings_ms"]
-    assert set(durations) == {"load_wallet", "total"}
-    assert durations["total"] >= durations["load_wallet"] >= 0
+    assert durations["total"] >= 0
 
-    monkeypatch.setattr(Wallet, "load_data", AsyncMock(side_effect=RuntimeError("private detail")))
+    monkeypatch.setattr(Wallet, "export_clear_token", AsyncMock(side_effect=RuntimeError("private detail")))
     failed = runner.invoke(cli.clear_wallet, ["issue", "1", *opts, "--timings"])
     assert failed.exit_code != 0
     assert "private detail" not in failed.output

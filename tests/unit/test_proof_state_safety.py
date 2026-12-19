@@ -860,9 +860,9 @@ async def test_lock_timing_and_timestamp_reuse(monkeypatch):
             later = wallet._event_timestamp(stored[0]) + 1
             monkeypatch.setattr(acorn_module, "time", lambda: later)
             assert (await wallet.release_lock())["released"]
-        assert len(queries) == 5
+        assert len(queries) == 4
         assert set(times) == {"lock_read", "lock_timestamp_wait", "lock_publish",
-                              "lock_verify", "lock_confirm", "unlock_read",
+                              "lock_verify", "unlock_read",
                               "unlock_timestamp_wait", "unlock_publish", "unlock_verify"}
         assert all(value >= 0 for value in times.values())
         assert not (await wallet._read_wallet_lock())["active"]
@@ -946,3 +946,128 @@ async def test_clear_same_second_release(monkeypatch, mode):
     if mode == "ordered":
         assert clock[0] == 100.25 and "unlock_verify" in times
     assert wallet._lock_token is None and wallet._lease_event_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["both", "missing_lock", "reject", "corrupt", "foreign"])
+async def test_clear_startup_reads_owned_records_under_mutex(monkeypatch, mode):
+    from acorn.withdrawal_relay import withdrawal_session
+    from acorn.issue_timing import collect
+
+    wallet = wallet_with_key()
+    wallet._lock_owner = None
+    wallet._load_proofs = AsyncMock()
+    wallet._read_wallet_lock = AsyncMock(return_value={"active": True})
+    wallet.get_wallet_info = AsyncMock(return_value="[]")
+    wallet.set_wallet_info = AsyncMock()
+    cipher = acorn_module.NIP44Encrypt(wallet.k)
+
+    def record(label, value):
+        return acorn_module.Event(
+            kind=37375, pub_key=wallet.pubkey_hex,
+            tags=[["d", wallet._record_label_hash(label)]],
+            content=cipher.encrypt(value, wallet.pubkey_hex),
+        )
+
+    class Pool:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def query(self, filters, **kwargs):
+            assert wallet._process_wallet_lock.locked()
+            assert len(filters) == 2
+            if mode == "reject":
+                raise RuntimeError("single filter only")
+            profile = record("wallet", "[]")
+            lease = record("lock", '{"version":1,"expires_at":9999999999,"token":"other"}')
+            if mode == "foreign":
+                lease.pub_key = "22"*32
+            if mode == "corrupt":
+                lease.content = "invalid"
+            return [profile] if mode == "missing_lock" else [profile, lease]
+
+    monkeypatch.setattr(wallet, "_bounded_pool", lambda *_: Pool())
+    async with withdrawal_session(wallet, load_wallet=True):
+        with collect(True) as times:
+            with pytest.raises(ValueError if mode == "corrupt" else RuntimeError,
+                               match=None if mode == "corrupt" else "Wallet is busy"):
+                await wallet.acquire_lock(attempts=1)
+    assert "load_wallet" in times
+    assert wallet._cash_deferred
+    assert wallet._process_wallet_lock is None
+    assert wallet._read_wallet_lock.await_count == int(mode in ("missing_lock", "foreign", "reject"))
+    assert wallet.get_wallet_info.await_count == int(mode == "reject")
+    wallet.set_wallet_info.assert_not_awaited()
+    wallet._load_proofs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "changed", "mismatch", "lost_ack", "ignored"])
+async def test_clear_pending_journal_requires_decrypted_canonical_readback(monkeypatch, mode):
+    from acorn.withdrawal_relay import withdrawal_session
+    w = wallet_with_key()
+    w._lock_token = "mine"
+    w._lock_owner = w._lock_actor()
+    w._confirm_withdrawal_owner = AsyncMock()
+    w.set_wallet_info = AsyncMock(return_value={"confirmed_at": 101, "event_id": "b"*64})
+    monkeypatch.setattr(acorn_module, "time", lambda: 100.5)
+    w._record_timestamp_after = AsyncMock(return_value=101)
+    prior = {"event_id": "f"*64, "created_at": 100}
+    events = []
+
+    class Pool:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            if mode == "lost_ack":
+                raise TimeoutError()
+
+        def publish(self, event):
+            assert event.is_valid() and event.id < prior["event_id"]
+            events.append(event)
+
+    async def read(label, _metadata):
+        assert label == acorn_module.PENDING_SWAPS_LABEL
+        _metadata.update(prior)
+        if mode == "ignored":
+            return "[{}]"
+        _metadata["event_id"] = "0"*64 if mode == "changed" else events[0].id
+        return "other" if mode == "mismatch" else "[]"
+
+    w.get_wallet_info = AsyncMock(side_effect=read)
+    monkeypatch.setattr(w, "_client_pool", lambda *_: Pool())
+    async with withdrawal_session(w):
+        operation = w._save_pending_swaps([], read={"_metadata": prior})
+        if mode in ("ok", "ignored"):
+            await operation
+        else:
+            with pytest.raises(acorn_module.RetryablePreSwapError):
+                await operation
+    assert w.set_wallet_info.await_count == int(mode == "ignored")
+    assert w._confirm_withdrawal_owner.await_count == int(mode == "ignored")
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ok", "expired", "socket", "token", "receipt", "task"])
+async def test_clear_staged_journal_is_single_use(case):
+    import asyncio
+    from acorn.withdrawal_relay import current_connection, withdrawal_session
+
+    w = wallet_with_key()
+    w._lock_token = "owner"
+    async with withdrawal_session(w):
+        c = current_connection(w)
+        c.socket = SimpleNamespace(closed=False, close=AsyncMock())
+        c.staged_receipt = (
+            "receipt", None if case == "task" else asyncio.current_task(),
+            "other" if case == "token" else "owner", object() if case == "socket" else c.socket,
+            acorn_module.monotonic() - (5 if case == "expired" else 0), "[]", {},
+        )
+        result = c.take_receipt("other" if case == "receipt" else "receipt")
+        assert result == (("[]", {}) if case == "ok" else None)
+        assert c.take_receipt("receipt") is None

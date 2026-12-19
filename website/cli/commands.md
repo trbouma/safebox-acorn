@@ -350,6 +350,15 @@ journal stages. `refresh_proofs` includes recovery preparation and mint
 requests. `mint_swap` measures the swap request alone. Nested times overlap
 their parents. A retry may skip stages already completed.
 
+On acceptance, public mint reads overlap `load_clear`. Check `mint_wait`
+for time still spent waiting on them. A verified staged receipt can skip
+`receipt_read`. The `pending_tiebreak` and `receipt_tiebreak` stages measure
+same-second journal updates. Check `pending_timestamp_wait` and
+`receipt_timestamp_wait` for fallback waits.
+
+To measure an issue and accept round trip, add the two `total` values.
+This excludes process startup and time spent copying and pasting the token.
+
 ## acorn clear balances { #clear-balances }
 
 Lists spendable balances. By default Acorn requests public keysets once per
@@ -390,8 +399,11 @@ includes `snapshot`. Compare `mint_swap` with the relay and wallet stages
 to see where time went. Each mint timing includes network latency.
 
 The `relay_connect` duration includes WebSocket setup and any reconnects.
-On a single connection it is part of `load_wallet`. Relay authentication
-and the first record query follow setup. Within `history_and_snapshot`,
+The first connection is included in `load_wallet`, which now covers a
+combined profile and lease read under the local mutex. That time is
+included in `lock` for issuance and pasted acceptance. The `lock_verify`
+stage includes decrypting the canonical lease, so a separate `lock_confirm`
+is usually unnecessary. Within `history_and_snapshot`,
 `history_and_cash_read` measures the combined history verification and
 Cash display snapshot query. A relay may require extra reads if it
 cannot answer both filters together.
