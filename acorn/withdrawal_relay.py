@@ -29,6 +29,14 @@ async def withdrawal_session(wallet):
             await connection.disconnect()
 
 
+def current_connection(wallet):
+    connection = _current.get()
+    if (connection is not None and connection.wallet is wallet
+            and connection.url == wallet.home_relay):
+        return connection
+    return None
+
+
 def home_pool(wallet, relays, factory, timeout=None):
     connection = _current.get()
     if (connection is not None and connection.wallet is wallet
@@ -44,6 +52,7 @@ class _Connection:
         self.url = wallet.home_relay
         self.session = session
         self.socket = None
+        self.verified_lease = None
         self.lock = asyncio.Lock()
 
     async def disconnect(self):

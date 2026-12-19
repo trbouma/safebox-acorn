@@ -32,8 +32,8 @@ from stroma import Keys, NIP44Encrypt, Client, ClientPool, Event
 
 from stroma import BasicKeySigner, GiftWrap, util_funcs, Entities, DeduplicateAcceptor
 
-from acorn.issue_timing import measure
-from acorn.withdrawal_relay import home_pool, withdrawal_session
+from acorn.issue_timing import measure, stage_time
+from acorn.withdrawal_relay import current_connection, home_pool, withdrawal_session
 from acorn import sweep
 from acorn.stroma_compat import KindOtherGiftWrap, ExtendedNIP44Encrypt
 from acorn.func_utils import (
@@ -4823,6 +4823,7 @@ class Acorn:
         verify: bool = False,
         verify_timeout: float = RELAY_VERIFY_TIMEOUT_SECONDS,
         preflight_existing: bool = True,
+        previous_created_at: int | None = None,
     ) -> dict:
         return await self._async_set_wallet_info(
             label,
@@ -4832,6 +4833,7 @@ class Acorn:
             verify=verify,
             verify_timeout=verify_timeout,
             preflight_existing=preflight_existing,
+            previous_created_at=previous_created_at,
         )
 
     async def _record_timestamp_after(self, previous: int | None, deadline: float) -> int:
@@ -4863,6 +4865,7 @@ class Acorn:
         verify: bool = False,
         verify_timeout: float = RELAY_VERIFY_TIMEOUT_SECONDS,
         preflight_existing: bool = True,
+        previous_created_at: int | None = None,
     ) -> dict:
         label_name_hash = self._record_label_hash(label)
 
@@ -4877,49 +4880,61 @@ class Acorn:
         )
 
         timestamp_deadline = monotonic() + max(0.5, float(verify_timeout))
-        previous_timestamp = None
+        previous_timestamp = previous_created_at
+        stage = None
+        if label == WALLET_LOCK_LABEL:
+            stage = "unlock" if label_info == "FALSE" else "lock"
+        elif label == PROOF_PERSISTENCE_PREFLIGHT_LABEL:
+            stage = "preflight"
+
+        def timing(part):
+            return stage_time(f"{stage}_{part}" if stage else None)
+
         if verify and preflight_existing:
             existing_filter = self._record_lookup_filter(
                 label_name_hash,
                 record_kind,
             )
-            async with self._client_pool(write_relays) as c:
-                try:
-                    existing = await asyncio.wait_for(
-                        c.query(existing_filter),
-                        timeout=min(
-                            RECORD_QUERY_ATTEMPT_TIMEOUT_SECONDS,
-                            max(0.5, float(verify_timeout)),
-                        ),
-                    )
-                except TimeoutError as exc:
-                    raise RuntimeError(
-                        "Record preflight query timed out on: "
-                        + ", ".join(write_relays)
-                    ) from exc
+            with timing("prior"):
+                async with self._client_pool(write_relays) as c:
+                    try:
+                        existing = await asyncio.wait_for(
+                            c.query(existing_filter),
+                            timeout=min(
+                                RECORD_QUERY_ATTEMPT_TIMEOUT_SECONDS,
+                                max(0.5, float(verify_timeout)),
+                            ),
+                        )
+                    except TimeoutError as exc:
+                        raise RuntimeError(
+                            "Record preflight query timed out on: "
+                            + ", ".join(write_relays)
+                        ) from exc
             canonical_existing = self._canonical_record_events(existing)
             if canonical_existing:
                 previous_timestamp = self._event_timestamp(canonical_existing[0])
 
-        created_at = await self._record_timestamp_after(previous_timestamp, timestamp_deadline)
+        with timing("timestamp_wait"):
+            created_at = await self._record_timestamp_after(previous_timestamp, timestamp_deadline)
 
-        async with self._client_pool(write_relays) as c:
-            n_msg = Event(
-                kind=record_kind,
-                content=wallet_info_encrypt,
-                pub_key=self.pubkey_hex,
-                tags=tags,
-                created_at=created_at,
-            )
-            n_msg.sign(self.privkey_hex)
-            c.publish(n_msg)
-            # The pool awaits publication acknowledgements on context exit.
-            self.logger.debug(
-                "op=set_wallet_info status=published event_id=%s kind=%s relays=%s",
-                n_msg.id,
-                record_kind,
-                len(write_relays),
-            )
+        with timing("publish"):
+            async with self._client_pool(write_relays) as c:
+                n_msg = Event(
+                    kind=record_kind,
+                    content=wallet_info_encrypt,
+                    pub_key=self.pubkey_hex,
+                    tags=tags,
+                    created_at=created_at,
+                )
+                n_msg.sign(self.privkey_hex)
+                c.publish(n_msg)
+                # The pool awaits publication acknowledgements on context exit.
+                self.logger.debug(
+                    "op=set_wallet_info status=published event_id=%s kind=%s relays=%s",
+                    n_msg.id,
+                    record_kind,
+                    len(write_relays),
+                )
 
         verification = {
             relay: {"readable": False, "canonical": False}
@@ -4936,17 +4951,18 @@ class Acorn:
                     if verification[relay]["canonical"]:
                         continue
                     try:
-                        async with self._client_pool([relay]) as c:
-                            remaining = deadline - monotonic()
-                            if remaining <= 0:
-                                break
-                            observed = await asyncio.wait_for(
-                                c.query(verify_filter),
-                                timeout=min(
-                                    RECORD_QUERY_ATTEMPT_TIMEOUT_SECONDS,
-                                    max(0.1, remaining),
-                                ),
-                            )
+                        with timing("verify"):
+                            async with self._client_pool([relay]) as c:
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    break
+                                observed = await asyncio.wait_for(
+                                    c.query(verify_filter),
+                                    timeout=min(
+                                        RECORD_QUERY_ATTEMPT_TIMEOUT_SECONDS,
+                                        max(0.1, remaining),
+                                    ),
+                                )
                         canonical = self._canonical_record_events(observed)
                         verification[relay]["readable"] = any(
                             str(each.id) == str(n_msg.id)
@@ -4971,7 +4987,8 @@ class Acorn:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     break
-                await asyncio.sleep(min(0.4, remaining))
+                with timing("retry_wait"):
+                    await asyncio.sleep(min(0.4, remaining))
 
             failed = [
                 relay for relay, state in verification.items()
@@ -5004,6 +5021,7 @@ class Acorn:
         record_by_hash: str = None,
         record_origin: str = None,
         relays: List[str] | str | None = None,
+        _metadata: dict | None = None,
     ):
         my_enc = NIP44Encrypt(self.k)
 
@@ -5032,6 +5050,8 @@ class Acorn:
             label_hash,
             relays=relays,
         )
+        if _metadata is not None:
+            _metadata["created_at"] = self._event_timestamp(event) if event else None
         if not event:
             self.logger.debug(
                 "op=get_wallet_info status=missing kind=%s",
@@ -5048,9 +5068,9 @@ class Acorn:
                 record_kind,
                 exc,
             )
+            if label == WALLET_LOCK_LABEL:
+                raise RuntimeError("Cannot decrypt wallet lock") from exc
             return None
-        
-        
 
         return decrypt_content
 
@@ -5515,12 +5535,22 @@ class Acorn:
 
     async def _read_wallet_lock(self) -> dict:
         try:
-            raw_value = await self.get_wallet_info(label=WALLET_LOCK_LABEL)
+            metadata = {}
+            kwargs = {"_metadata": metadata} if current_connection(self) else {}
+            raw_value = await self.get_wallet_info(label=WALLET_LOCK_LABEL, **kwargs)
         except ACCESS_ERRORS:
             raise
         except (RuntimeError, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError, httpx.HTTPError) as exc:
             raise RuntimeError(f"Unable to read wallet lock: {exc}") from exc
-        return self._parse_wallet_lock(raw_value)
+        return {**self._parse_wallet_lock(raw_value), **metadata}
+
+    @staticmethod
+    def _lock_write_options(state):
+        # The ownership read just fetched this exact canonical coordinate.
+        # Preserve timestamp ordering even when release follows within a second.
+        if "created_at" in state:
+            return {"preflight_existing": False, "previous_created_at": state["created_at"]}
+        return {}
 
     def _lock_actor(self) -> str:
         task = asyncio.current_task()
@@ -5573,7 +5603,7 @@ class Acorn:
         token = secrets.token_hex(16)
         try:
             for attempt in range(1, attempts + 1):
-                lock_state = await self._read_wallet_lock()
+                lock_state = await measure("lock_read", self._read_wallet_lock())
                 if not lock_state["active"]:
                     now = int(time())
                     lock_value = json.dumps({
@@ -5583,14 +5613,25 @@ class Acorn:
                         "acquired_at": now,
                         "expires_at": now + WALLET_LOCK_LEASE_SECONDS,
                     }, separators=(",", ":"))
-                    await self.set_wallet_info(
+                    connection = current_connection(self)
+                    before_write = connection.socket if connection else None
+                    write_started = monotonic()
+                    result = await self.set_wallet_info(
                         label=WALLET_LOCK_LABEL,
                         label_info=lock_value,
                         verify=True,
+                        **self._lock_write_options(lock_state),
                     )
-                    observed = await self._read_wallet_lock()
+                    observed = await measure("lock_confirm", self._read_wallet_lock())
                     if observed.get("active") and observed.get("token") == token:
                         self._lock_acquired_at = monotonic()
+                        if (connection and before_write is not None
+                                and connection.socket is before_write and result
+                                and result.get("verified") and result.get("event_id")
+                                and result.get("relays") == [self.home_relay]):
+                            connection.verified_lease = (
+                                token, before_write, write_started, result["event_id"]
+                            )
                         self._lock_owner = actor
                         self._lock_token = token
                         self._lock_depth = 1
@@ -5602,7 +5643,7 @@ class Acorn:
                         )
                         return
                 if attempt < attempts:
-                    await asyncio.sleep(1)
+                    await measure("lock_retry_wait", asyncio.sleep(1))
 
             wait_ms = int((monotonic() - start_wait) * 1000)
             raise RuntimeError(
@@ -5660,13 +5701,14 @@ class Acorn:
             )
         release_result = {"released": True, "error": None}
         try:
-            lock_state = await self._read_wallet_lock()
+            lock_state = await measure("unlock_read", self._read_wallet_lock())
             if lock_state.get("token") == self._lock_token:
                 try:
                     await self.set_wallet_info(
                         label=WALLET_LOCK_LABEL,
                         label_info="FALSE",
                         verify=True,
+                        **self._lock_write_options(lock_state),
                     )
                 except Exception as exc:
                     release_result = {
@@ -10679,6 +10721,28 @@ class Acorn:
         
         return msg_out
 
+    async def _confirm_withdrawal_owner(self, token):
+        state = await measure("preflight_owner", self._read_wallet_lock())
+        if not state.get("active") or state.get("token") != token:
+            raise RuntimeError("Clear withdrawal lease lost before swap")
+
+    async def _withdrawal_preflight(self):
+        """Reuse one fresh, verified lease write on the same live relay socket."""
+        connection = current_connection(self)
+        if connection is None or not connection.verified_lease:
+            if connection and getattr(self, "_lock_token", None):
+                await self._confirm_withdrawal_owner(self._lock_token)
+            return await self._preflight_proof_persistence()
+        token, socket, write_started, event_id = connection.verified_lease
+        connection.verified_lease = None
+        if self._lock_owner != self._lock_actor() or self._lock_token != token:
+            raise RuntimeError("Clear withdrawal lease changed before swap")
+        await self._confirm_withdrawal_owner(token)
+        if (connection.socket is not socket or socket.closed
+                or monotonic() - write_started > 5):
+            return await self._preflight_proof_persistence()
+        return {"status": "OK", "relay_event_id": event_id}
+
     async def _preflight_proof_persistence(self) -> dict:
         """Require relay read-after-write before an irreversible mint operation."""
 
@@ -14690,7 +14754,9 @@ class Acorn:
         # create proofs to melt, and proofs_remaining
 
         try:
-            await measure("relay_preflight", self._preflight_proof_persistence())
+            preflight = (self._withdrawal_preflight if not persist_cash and unit.startswith("cmu-")
+                         else self._preflight_proof_persistence)
+            await measure("relay_preflight", preflight())
         except (RuntimeError, httpx.TransportError) as exc:
             detail = str(exc).strip() or type(exc).__name__
             raise RetryablePreSwapError(

@@ -552,6 +552,28 @@ The relay lease reduces accidental concurrent mutation but does not turn an
 eventually consistent relay into a transactional database. Multi-device and
 partitioned-relay behavior therefore remains a release-hardening concern.
 
+### Clear withdrawal timing and relay preflight
+
+During a Clear withdrawal, the lock read also supplies the previous record’s
+timestamp for the next verified write. Acquisition still confirms the decrypted
+ownership token. Release still checks ownership and waits for a later timestamp
+before replacing the record. A corrupt lock blocks acquisition.
+
+A verified lease write can satisfy one Clear withdrawal persistence check on
+the same open home-relay socket. Acorn reads the active lease again before
+the swap and stops on lost or expired ownership. Reuse expires five seconds
+after the write began. This conservative cutoff bounds how long the previous
+write can serve as evidence of relay availability. A stale or disconnected
+session requires the usual marker write and read-back. Neither check guarantees
+that the relay will remain available after a swap.
+
+Use `--timings` on a planned `acorn clear issue` withdrawal. It spends funds.
+The nested `lock_*` and `unlock_*` durations distinguish ownership reads,
+publication, canonical verification, waits for the next whole second and retry
+delays. `preflight_owner` measures the ownership check. `preflight_publish`
+indicates a separate marker write. Repeated attempts accumulate. Parent totals
+already include their nested durations. Keep the token on stdout private.
+
 ### Replication needs verification
 
 Replication should eventually support a verify step that confirms target relay

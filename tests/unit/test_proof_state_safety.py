@@ -783,3 +783,83 @@ async def test_cancelled_local_wait_does_not_release_another_owner():
     assert lock.locked()
     assert wallet._process_wallet_lock is None
     lock.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["fresh", "stale", "reconnect", "expired", "stolen"])
+async def test_clear_preflight_requires_fresh_owned_lease(case):
+    from acorn.withdrawal_relay import withdrawal_session, current_connection
+    from acorn.issue_timing import collect
+
+    wallet = wallet_with_key()
+    wallet._lock_owner = wallet._lock_actor()
+    wallet._lock_token = "disposable"
+    wallet._preflight_proof_persistence = AsyncMock(return_value={"status": "OK"})
+    wallet._read_wallet_lock = AsyncMock(return_value={
+        "active": case != "expired",
+        "token": "different" if case == "stolen" else wallet._lock_token,
+    })
+    async with withdrawal_session(wallet):
+        connection = current_connection(wallet)
+        socket = SimpleNamespace(closed=False, close=AsyncMock())
+        connection.socket = socket
+        connection.verified_lease = (
+            wallet._lock_token, object() if case == "reconnect" else socket,
+            acorn_module.monotonic() - (10 if case == "stale" else 0), "test-event",
+        )
+        with collect(True) as times:
+            if case in ("expired", "stolen"):
+                with pytest.raises(RuntimeError, match="lease lost"):
+                    await wallet._withdrawal_preflight()
+                wallet._preflight_proof_persistence.assert_not_awaited()
+            else:
+                result = await wallet._withdrawal_preflight()
+                if case == "fresh":
+                    assert result["relay_event_id"] == "test-event"
+                    wallet._preflight_proof_persistence.assert_not_awaited()
+                    await wallet._withdrawal_preflight()
+                wallet._preflight_proof_persistence.assert_awaited_once()
+            assert set(times) == {"preflight_owner"}
+            assert connection.verified_lease is None
+
+
+@pytest.mark.asyncio
+async def test_lock_timing_and_timestamp_reuse(monkeypatch):
+    from acorn.issue_timing import collect
+    from acorn.withdrawal_relay import withdrawal_session
+
+    wallet = wallet_with_key()
+    stored = []
+    queries = []
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def publish(self, event):
+            assert event.is_valid()
+            if stored:
+                assert wallet._event_timestamp(event) > wallet._event_timestamp(stored[0])
+            stored[:] = [event]
+
+        async def query(self, filters, **kwargs):
+            queries.append(filters)
+            return list(stored)
+
+    monkeypatch.setattr(acorn_module, "ClientPool", Pool)
+    async with withdrawal_session(wallet):
+        with collect(True) as times:
+            await wallet.acquire_lock()
+            await wallet.release_lock()
+        assert len(queries) == 5
+        assert set(times) == {"lock_read", "lock_timestamp_wait", "lock_publish",
+                              "lock_verify", "lock_confirm", "unlock_read",
+                              "unlock_timestamp_wait", "unlock_publish", "unlock_verify"}
+        assert all(value >= 0 for value in times.values())
+        assert not (await wallet._read_wallet_lock())["active"]

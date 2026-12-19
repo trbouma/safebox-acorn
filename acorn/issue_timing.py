@@ -17,12 +17,21 @@ def collect(enabled: bool):
         _active.reset(token)
 
 
-async def measure(stage, operation):
+@contextmanager
+def stage_time(stage):
+    """Accumulate repeated attempts without recording arguments or event data."""
     durations = _active.get()
-    if durations is None:
-        return await operation
+    if durations is None or stage is None:
+        yield
+        return
     start = perf_counter()
     try:
-        return await operation
+        yield
     finally:
-        durations[stage] = round((perf_counter() - start) * 1000, 2)
+        elapsed = (perf_counter() - start) * 1000
+        durations[stage] = round(durations.get(stage, 0) + elapsed, 2)
+
+
+async def measure(stage, operation):
+    with stage_time(stage):
+        return await operation
