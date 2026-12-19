@@ -110,6 +110,10 @@ Use the full event identifier reported for the pending transfer. Clear units are
 not interchangeable with sats or with other Clear units. The issuing mint must
 be reachable from the environment doing the acceptance.
 
+For a pasted Clear token, run `acorn clear accept --token --timings` and
+paste it at the hidden prompt. This skips inbox discovery. Verify the
+updated balance with `acorn clear balances`.
+
 ## 5. Pay, communicate, and store records
 
 These commands can send value or messages; replace recipients deliberately:

@@ -856,10 +856,93 @@ async def test_lock_timing_and_timestamp_reuse(monkeypatch):
     async with withdrawal_session(wallet):
         with collect(True) as times:
             await wallet.acquire_lock()
-            await wallet.release_lock()
+            # Exercise the ordinary later-second path deterministically.
+            later = wallet._event_timestamp(stored[0]) + 1
+            monkeypatch.setattr(acorn_module, "time", lambda: later)
+            assert (await wallet.release_lock())["released"]
         assert len(queries) == 5
         assert set(times) == {"lock_read", "lock_timestamp_wait", "lock_publish",
                               "lock_verify", "lock_confirm", "unlock_read",
                               "unlock_timestamp_wait", "unlock_publish", "unlock_verify"}
         assert all(value >= 0 for value in times.values())
         assert not (await wallet._read_wallet_lock())["active"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "ordered", "reject", "ignored", "exhausted", "new_owner", "changed_on_retry",
+    "lost_ack", "wrong_event", "expired",
+])
+async def test_clear_same_second_release(monkeypatch, mode):
+    from acorn.issue_timing import collect
+    from acorn.withdrawal_relay import withdrawal_session
+
+    wallet = wallet_with_key()
+    clock = [100.25]
+    monkeypatch.setattr(acorn_module, "time", lambda: clock[0])
+
+    async def advance(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(acorn_module.asyncio, "sleep", advance)
+    wallet._lock_owner = wallet._lock_actor()
+    wallet._lock_token = "mine"
+    wallet._lock_depth = 1
+    wallet._lease_event_id = ("0" if mode == "exhausted" else "f") * 64
+    lease = dict(active=mode != "expired", token="mine", created_at=100,
+                 event_id="a"*64 if mode == "wrong_event" else wallet._lease_event_id)
+    other = dict(active=True, token="other", created_at=100, event_id="1"*64)
+    writes = []
+    reads = []
+
+    async def read():
+        reads.append(clock[0])
+        if writes and mode == "ordered":
+            return dict(active=False, event_id=writes[0].id, created_at=100)
+        if writes and (mode == "new_owner" or (mode == "changed_on_retry" and clock[0] >= 101)):
+            return other
+        return lease
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            if mode == "reject":
+                raise acorn_module.RelayRejectedError("later timestamps only")
+            if mode == "lost_ack":
+                raise TimeoutError("missing acknowledgement")
+
+        def publish(self, event):
+            writes.append(event)
+
+    monkeypatch.setattr(acorn_module, "ClientPool", Pool)
+    wallet._read_wallet_lock = AsyncMock(side_effect=read)
+    wallet.set_wallet_info = AsyncMock()
+    async with withdrawal_session(wallet):
+        with collect(True) as times:
+            result = await wallet.release_lock()
+    fallback = mode in {"ignored", "reject", "exhausted"}
+    assert result["released"] == (mode == "ordered" or fallback)
+    assert len(writes) == (0 if mode in {"exhausted", "wrong_event", "expired"} else 1)
+    if writes:
+        event = writes[0]
+        assert event.is_valid() and event.id < lease["event_id"]
+        assert event.created_at == 100 and event.kind == 37375
+        assert wallet._record_event_tag(event, "d") == wallet._record_label_hash("lock")
+        assert acorn_module.NIP44Encrypt(wallet.k).decrypt(event.content, wallet.pubkey_hex) == "FALSE"
+        assert "unlock_tiebreak" in times
+    if fallback:
+        assert reads[-1] >= 101 and "unlock_recheck" in times
+        wallet.set_wallet_info.assert_awaited_once_with(
+            label="lock", label_info="FALSE", verify=True,
+            preflight_existing=False, previous_created_at=100,
+        )
+    else:
+        wallet.set_wallet_info.assert_not_awaited()
+    if mode == "ordered":
+        assert clock[0] == 100.25 and "unlock_verify" in times
+    assert wallet._lock_token is None and wallet._lease_event_id is None

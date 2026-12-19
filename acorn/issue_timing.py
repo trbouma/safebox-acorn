@@ -1,4 +1,4 @@
-"""Opt-in withdrawal diagnostics. Record only static stage names and durations."""
+"""Opt-in Clear CLI diagnostics. Record only static stage names and durations."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar

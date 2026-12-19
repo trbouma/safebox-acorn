@@ -25,6 +25,14 @@ from acorn.payment_request import (
 
 
 class PlaintextNip44:
+    max_plaintext_size = 262143
+
+    def conversation_key(self, pubkey):
+        return pubkey
+
+    def decrypt_with_conversation_key(self, payload, key, **kwargs):
+        return self.decrypt(payload, key)
+
     def __init__(self, _keys):
         pass
 
@@ -878,3 +886,81 @@ async def test_deferred_cash_falls_back_on_cache_miss_and_skips_on_error():
     w.get_balance_snapshot.side_effect = RuntimeError("invalid snapshot")
     await w._publish_balance_snapshot_best_effort(clear_records=[])
     w.set_wallet_info.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_withdrawal_deletion_query_targets_loaded_proofs(monkeypatch):
+    from acorn.withdrawal_relay import withdrawal_session
+
+    w = wallet()
+    old = await w.add_clear_proof_event(
+        mint="https://clear.one", unit="cmu-one", proofs=[proof(2, "keyset-a", "2")],
+    )
+    saved = await w.add_clear_proof_event(
+        mint="https://clear.one", unit="cmu-one", proofs=[proof(1, "keyset-a", "1")],
+        deleted_event_ids=[old["event_id"]],
+    )
+    deletion = Event(kind=5, pub_key=w.pubkey_hex, content="", tags=[["e", saved["event_id"]]])
+    deletion.sign(w.privkey_hex)
+    MemoryPool.events.append(deletion)
+    queries = []
+
+    class Capture(MemoryPool):
+        async def query(self, filters):
+            queries.append(filters[0])
+            return await super().query(filters)
+
+    monkeypatch.setattr(acorn_module, "ClientPool", Capture)
+    async with withdrawal_session(w):
+        assert await w._load_clear_proof_state() == []
+    assert queries[1]["#e"] == [saved["event_id"]]
+    assert queries[1]["authors"] == [w.pubkey_hex]
+    assert queries[1]["kinds"] == [5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["both", "wrong_label", "wrong_author", "limited", "reject"])
+async def test_history_combined_read_preserves_cash_and_checks_history(monkeypatch, mode):
+    from acorn.withdrawal_relay import withdrawal_session
+
+    w = wallet()
+    w._cash_deferred = True
+    w.get_balance_snapshot = AsyncMock(return_value={"cash": {"amount": 12, "proof_count": 1}})
+    w.set_wallet_info = AsyncMock(return_value={})
+    calls = []
+    label = w._record_label_hash(acorn_module.BALANCE_SNAPSHOT_LABEL)
+    other = Keys()
+    snapshot = Event(
+        kind=37376, pub_key=other.public_key_hex() if mode == "wrong_author" else w.pubkey_hex,
+        tags=[["d", "other" if mode == "wrong_label" else label]],
+        content=json.dumps({"type": "acorn-balance-snapshot", "version": 1,
+                            "observed_at": 1, "cash": {"amount": 42, "proof_count": 1}}),
+    )
+    snapshot.sign(other.private_key_hex() if mode == "wrong_author" else w.privkey_hex)
+
+    class Capture(MemoryPool):
+        async def query(self, filters):
+            calls.append(filters)
+            events = await super().query(filters)
+            if len(filters) == 1:
+                return events
+            if mode == "reject":
+                raise RuntimeError("single filter only")
+            if mode == "limited":
+                return [snapshot]
+            return events + [snapshot]
+
+    monkeypatch.setattr(acorn_module, "ClientPool", Capture)
+    async with withdrawal_session(w):
+        result = await w.add_clear_transaction_history(
+            direction="out", operation="send", amount=1, mint="https://clear.one",
+            unit="cmu-one", snapshot_records=[],
+        )
+    assert result["verified"]
+    assert calls[0][1] == w._record_lookup_filter(label, 37376)[0]
+    if mode in ("limited", "reject"):
+        assert calls[1] == [calls[0][0]]
+    assert len(calls) == (2 if mode in ("limited", "reject") else 1)
+    assert w.get_balance_snapshot.await_count == (0 if mode == "both" else 1)
+    saved = json.loads(w.set_wallet_info.await_args.args[1])
+    assert saved["cash"]["amount"] == (42 if mode == "both" else 12)
+    assert saved["clear"] == []

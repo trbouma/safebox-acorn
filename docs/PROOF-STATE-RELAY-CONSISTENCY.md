@@ -471,6 +471,13 @@ replacement event IDs so an operator can investigate the relay directly.
 
 ### Clear receipt acceptance recovers delayed swap state
 
+For `clear accept --token`, the CLI holds one reentrant wallet lease across
+staging and acceptance on the same task. Staging journals the normalized
+token under its deterministic receipt ID before the swap. Retrying the
+same token follows the existing pending or accepted receipt path. The
+accepted journal entry omits bearer material. The hidden prompt precedes
+timing collection so operator input time is excluded.
+
 A Clear mint can atomically consume receipt inputs before the relay exposes the
 replacement proof event written by the accepting Acorn. A later acceptance
 attempt may therefore load no replacement state and receive `proof is already
@@ -556,8 +563,24 @@ partitioned-relay behavior therefore remains a release-hardening concern.
 
 During a Clear withdrawal, the lock read also supplies the previous record’s
 timestamp for the next verified write. Acquisition still confirms the decrypted
-ownership token. Release still checks ownership and waits for a later timestamp
-before replacing the record. A corrupt lock blocks acquisition.
+ownership token. A corrupt lock blocks acquisition.
+
+In Clear withdrawal and CLI acceptance sessions Acorn checks the active
+lease token, actor and exact acquired event ID before release. If the clock
+is still in the acquisition second, Acorn can publish an encrypted `FALSE`
+at that timestamp. Both Spurline and Acorn select the lowest event ID on a
+tie. Acorn tries up to 64 fresh encryptions locally, signs and publishes
+only a winning candidate, then reads back the exact canonical release.
+The event kind, private label and payload remain compatible with older
+clients. Acquisition and ordinary record writes still require a later second.
+
+If no candidate wins, the relay explicitly rejects it or the old lease is
+still canonical, Acorn waits for a later timestamp and checks the original
+active lease again before a normal verified release. A changed lease or
+uncertain publication stops the retry. Unverified cleanup retains the
+existing expiry behavior. A kind 5 deletion was ruled out because Spurline
+keeps the deleted winner in its replacement index. A separate release record
+would require other clients to understand a new lease protocol.
 
 A verified lease write can satisfy one Clear withdrawal persistence check on
 the same open home-relay socket. Acorn reads the active lease again before
@@ -573,6 +596,28 @@ publication, canonical verification, waits for the next whole second and retry
 delays. `preflight_owner` measures the ownership check. `preflight_publish`
 indicates a separate marker write. Repeated attempts accumulate. Parent totals
 already include their nested durations. Keep the token on stdout private.
+
+Acorn validates every Clear proof event before removing superseded
+records. A later deletion of a replacement cannot restore its predecessors
+in the returned chain. When at most 128 candidates remain, the withdrawal
+queries kind 5 deletions by author and those candidate `#e` references.
+Larger batches use the full author deletion query. An empty batch needs no
+query. Self-encrypted records share one NIP-44 conversation key derivation
+per batch. Each record still undergoes decryption and state validation.
+
+When Cash loading is deferred, the withdrawal requests the existing display
+snapshot alongside the history read-back. History still requires the exact
+published event ID. If a relay rejects the combined request or omits that
+ID, Acorn queries history separately. Only a snapshot matching the wallet
+author, kind and private record label can supply the displayed Cash entry.
+A missing snapshot uses the ordinary lookup path. Clear balances come from
+the verified proof changes. Spending never depends on a display snapshot.
+
+The CLI overlaps public mint metadata reads with lock acquisition and
+proof loading. Only the same wallet, mint and CMU can consume the lookup,
+once per withdrawal. Acorn waits for that lookup before the final ownership
+check and refreshes stale metadata after five seconds. It checks the output
+keyset and denomination keys before swapping.
 
 ### Replication needs verification
 

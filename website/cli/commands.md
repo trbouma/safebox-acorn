@@ -311,7 +311,7 @@ Options:
   --help  Show this message and exit.
 
 Commands:
-  accept    Accept a pending Clear transfer
+  accept    Accept a pending Clear transfer or paste a Clear token.
   balances  Show spendable Clear balances
   issue     Withdraw existing Mint Notes as a private bearer token
   history   Show append-only Clear transaction history
@@ -319,17 +319,36 @@ Commands:
 
 ## acorn clear accept { #clear-accept }
 
-Accepts the pending Clear transfer identified by its full event ID through its issuing mint. Requires access to that mint and writes proof/history state.
+Accept a pending transfer by full event ID or use `--token` to paste a
+Clear Mint Note. Choose exactly one input. Acorn contacts the issuing
+mint and saves replacement proofs and history to your wallet.
 
 ```text
-Usage: acorn clear accept [OPTIONS] EVENT_ID
-
-  Accept a pending Clear transfer
+Usage: acorn clear accept [OPTIONS] [EVENT_ID]
 
 Options:
-  --json  Emit JSON output.
-  --help  Show this message and exit.
+  --token    Prompt privately for a cashuA or cashuB Clear token.
+  --timings  Write stage durations in milliseconds to stderr.
+  --json     Emit JSON output.
+  --help     Show this message and exit.
 ```
+
+```bash
+acorn clear accept --token --timings
+```
+
+Paste the token at the hidden prompt and press Enter. Keep the token out
+of command arguments and logs. If interrupted, keep the original token
+and check Clear balances and history. Pasting the same token again reuses
+the saved receipt. A completed receipt returns `already_accepted` in JSON
+without crediting the balance again.
+
+The timer starts after input. The `timings_ms` object goes to stderr,
+separate from the result on stdout. `stage_token` includes saving the private
+receipt. `accept_receipt` includes the applicable proof, mint, history and
+journal stages. `refresh_proofs` includes recovery preparation and mint
+requests. `mint_swap` measures the swap request alone. Nested times overlap
+their parents. A retry may skip stages already completed.
 
 ## acorn clear balances { #clear-balances }
 
@@ -370,9 +389,32 @@ only. The total excludes process startup. The `history_and_snapshot` time
 includes `snapshot`. Compare `mint_swap` with the relay and wallet stages
 to see where time went. Each mint timing includes network latency.
 
+The `relay_connect` duration includes WebSocket setup and any reconnects.
+On a single connection it is part of `load_wallet`. Relay authentication
+and the first record query follow setup. Within `history_and_snapshot`,
+`history_and_cash_read` measures the combined history verification and
+Cash display snapshot query. A relay may require extra reads if it
+cannot answer both filters together.
+
 Standard output contains the private bearer token. Protect it from logs,
 shared terminals and clipboard history. After an interruption check balances
 and history before attempting another withdrawal.
+
+Acorn requests public keysets and keys from the specified mint while
+locking the wallet and loading proofs. The mint may see those requests
+even if the balance is insufficient. Proof checks and the swap still
+follow the ownership check. Acorn refreshes metadata older than five
+seconds before using it.
+
+Use `mint_wait` to see how long Acorn still waited for the background
+lookup. It can be near zero even when `mint_keysets` and `mint_keys`
+took time. Avoid adding overlapping durations to the total. Within
+`load_clear`, compare `clear_proof_read`, `clear_deletion_read` and
+`clear_decode`. For both issue and acceptance, `unlock_tiebreak` measures
+local work to release a lease in the same second. A successful same-second
+release skips `unlock_timestamp_wait`. If a later timestamp is necessary,
+`unlock_recheck` measures the ownership check before retrying. A new
+withdrawal may still wait at `lock_timestamp_wait` during acquisition.
 
 ## acorn clear history { #clear-history }
 

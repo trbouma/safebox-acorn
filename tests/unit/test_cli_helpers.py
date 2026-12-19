@@ -1690,3 +1690,96 @@ def test_clear_names_match_mint_unit_and_all_keysets(monkeypatch, tmp_path):
     b = balance("a","u","k")
     clear_labels.add_friendly_names([b])
     assert "friendly_name" not in b
+
+
+def _clear_accept_runner():
+    import inspect
+    if "mix_stderr" in inspect.signature(CliRunner).parameters:
+        return CliRunner(mix_stderr=False)
+    return CliRunner()
+
+
+@pytest.mark.parametrize("encoding", ["cashuA", "cashuB"])
+def test_clear_accept_paste_and_retry(monkeypatch, tmp_path, encoding):
+    from acorn.acorn import Acorn, CLEAR_RECEIPTS_LABEL
+    from acorn.models import Proof, TokenV3, TokenV3Token
+    from acorn.token_codec import encode_cashu_token
+    cli = _load_cli(monkeypatch, tmp_path)
+    mint = "https://clear.example"
+    unit = "cmu-0011223344556677"
+    incoming = Proof(id="01"+"ab"*32, C="02"+"12"*32, amount=1, secret="private-input")
+    encoded = encode_cashu_token(TokenV3(
+        token=[TokenV3Token(mint=mint, proofs=[incoming])], unit=unit,
+    ), encoding)
+    w = Acorn.__new__(Acorn)
+    w.home_relay = "ws://home.example"
+    w.known_mints = {}
+    w.load_data = AsyncMock()
+    w.acquire_lock = AsyncMock()
+    w.release_lock = AsyncMock()
+    journal = {}
+
+    async def save(label, raw, *, verify):
+        assert verify
+        journal[label] = raw
+
+    async def swap(*args, **kwargs):
+        assert json.loads(journal[CLEAR_RECEIPTS_LABEL])[0]["status"] == "pending"
+        return [incoming.model_copy(update={"secret": "replacement"})]
+
+    w.get_wallet_info = AsyncMock(side_effect=journal.get)
+    w.set_wallet_info = AsyncMock(side_effect=save)
+    w._load_clear_proof_state = AsyncMock(return_value=[])
+    w.swap_proofs = AsyncMock(side_effect=swap)
+    w.add_clear_proof_event = AsyncMock(return_value={"event_id": "b"*64})
+    w._complete_pending_swap = AsyncMock()
+    w.get_clear_transaction_history = AsyncMock(return_value=[])
+    w.add_clear_transaction_history = AsyncMock(return_value={"event_id": "c"*64})
+    monkeypatch.setattr(cli, "Acorn", lambda **kwargs: w)
+    runner = _clear_accept_runner()
+    args = ["accept", "--token", "--timings", "--json"]
+    result = runner.invoke(cli.clear_wallet, args, input=encoded+"\n")
+    assert result.exit_code == 0, type(result.exception)
+    assert encoded not in result.stdout + result.stderr
+    assert "private-input" not in result.stdout + result.stderr
+    assert encoded not in journal[CLEAR_RECEIPTS_LABEL]
+    receipt = json.loads(result.stdout)
+    assert receipt["unit"] == unit and receipt["amount"] == 1
+    assert receipt["already_accepted"] is False
+    times = json.loads(result.stderr.splitlines()[-1])["timings_ms"]
+    assert times["total"] >= times["stage_token"] >= 0
+    assert times["accept_receipt"] >= times["refresh_proofs"] >= 0
+    again = runner.invoke(cli.clear_wallet, ["accept", "--token"], input=encoded+"\n")
+    assert again.exit_code == 0 and "Already accepted" in again.stdout
+    assert "timings_ms" not in again.output
+    event = runner.invoke(cli.clear_wallet, ["accept", receipt["event_id"], "--timings"])
+    assert event.exit_code == 0 and "Already accepted" in event.stdout
+    assert "stage_token" not in json.loads(event.stderr)["timings_ms"]
+    w.swap_proofs.assert_awaited_once()
+    w.add_clear_proof_event.assert_awaited_once()
+    w.add_clear_transaction_history.assert_awaited_once()
+    assert w.acquire_lock.await_count == w.release_lock.await_count
+
+
+def test_clear_accept_private_failure_and_usage(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    cli = _load_cli(monkeypatch, tmp_path)
+    secret = "cashuBprivate-content"
+    w = SimpleNamespace(home_relay="ws://home.example", load_data=AsyncMock(),
+                        acquire_lock=AsyncMock(), release_lock=AsyncMock(),
+                        stage_pasted_clear_token=AsyncMock(side_effect=ValueError(secret)),
+                        accept_pending_clear_receipt=AsyncMock())
+    monkeypatch.setattr(cli, "Acorn", lambda **kwargs: w)
+    runner = _clear_accept_runner()
+    for args in [[], ["--token", "a"*64], [secret], ["--token", secret]]:
+        result = runner.invoke(cli.clear_wallet, ["accept", *args])
+        assert result.exit_code == 2 and secret not in result.stdout + result.stderr
+    w.load_data.assert_not_awaited()
+    result = runner.invoke(cli.clear_wallet, ["accept", "--token", "--json", "--timings"],
+                           input=secret+"\n")
+    assert result.exit_code == 1
+    assert secret not in result.stdout + result.stderr
+    assert json.loads(result.stdout)["status"] == "ERROR"
+    assert "total" in json.loads(result.stderr.splitlines()[-1])["timings_ms"]
+    w.release_lock.assert_awaited_once()
+    w.accept_pending_clear_receipt.assert_not_awaited()

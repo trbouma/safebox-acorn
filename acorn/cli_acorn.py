@@ -2266,6 +2266,14 @@ def clear_balances(json_output, no_names):
     click.echo(_format_clear_balances(balances))
 
 
+def _emit_clear_timings(durations):
+    # A closed diagnostic stream must not prevent delivery of the result.
+    try:
+        click.echo(json.dumps({"timings_ms": durations}), err=True)
+    except (OSError, ValueError):
+        pass
+
+
 @clear_wallet.command("issue", help="Withdraw existing Mint Notes as a private bearer token. This spends wallet funds.")
 @click.argument("amount", type=click.IntRange(min=1))
 @click.option("--mint", required=True, help="Exact Clear mint URL.")
@@ -2275,6 +2283,7 @@ def clear_balances(json_output, no_names):
 @click.option("--timings", is_flag=True, help="Write withdrawal stage durations in milliseconds to stderr.")
 def clear_issue(amount, mint, unit, keyset, json_output, timings):
     from acorn.issue_timing import collect, measure
+    from acorn.withdrawal_mint import prefetch_keysets
     from acorn.withdrawal_relay import withdrawal_session
 
     if not re.fullmatch(r"cmu-[0-9a-f]{16}", unit):
@@ -2287,9 +2296,10 @@ def clear_issue(amount, mint, unit, keyset, json_output, timings):
                        mints=MINTS, logging_level=LOGGING_LEVEL)
         async with withdrawal_session(wallet):
             await measure("load_wallet", wallet.load_data(load_cash=False))
-            return await wallet.export_clear_token(
-                mint=mint, unit=unit, amount=amount, keyset=keyset
-            )
+            async with prefetch_keysets(wallet, mint, unit):
+                return await wallet.export_clear_token(
+                    mint=mint, unit=unit, amount=amount, keyset=keyset
+                )
 
     try:
         with collect(timings) as durations:
@@ -2300,39 +2310,69 @@ def clear_issue(amount, mint, unit, keyset, json_output, timings):
         ) from None
     finally:
         if timings:
-            # A closed diagnostic stream must not prevent delivery of the token.
-            try:
-                click.echo(json.dumps({"timings_ms": durations}), err=True)
-            except (OSError, ValueError):
-                pass
+            _emit_clear_timings(durations)
     if json_output:
         _emit_json(result)
     else:
         click.echo(result["token"])
 
 
-@clear_wallet.command("accept", help="Accept a pending Clear transfer")
-@click.argument("event_id")
+@clear_wallet.command("accept", help="Accept a pending Clear transfer or paste a Clear token.")
+@click.argument("event_id", required=False)
+@click.option("--token", "paste_token", is_flag=True, help="Prompt privately for a cashuA or cashuB Clear token.")
+@click.option("--timings", is_flag=True, help="Write stage durations in milliseconds to stderr.")
 @click.option("--json", "json_output", is_flag=True, help="Emit JSON output.")
-def clear_accept(event_id, json_output):
-    acorn_obj = Acorn(
-        nsec=NSEC,
-        relays=RELAYS,
-        home_relay=HOME_RELAY,
-        mints=MINTS,
-        logging_level=LOGGING_LEVEL,
-    )
+def clear_accept(event_id, paste_token, timings, json_output):
+    from acorn.issue_timing import collect, measure
+    from acorn.withdrawal_relay import withdrawal_session
+
+    if paste_token == (event_id is not None):
+        raise click.UsageError("Specify either EVENT_ID or --token.")
+    if event_id is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", event_id):
+        raise click.UsageError("Expected a full event ID. Use --token to paste a Clear token.")
+    token = _prompt_secret("Clear token") if paste_token else None
+
+    async def accept():
+        wallet = Acorn(
+            nsec=NSEC, relays=RELAYS, home_relay=HOME_RELAY,
+            mints=MINTS, logging_level=LOGGING_LEVEL,
+        )
+        async with withdrawal_session(wallet):
+            await measure("load_wallet", wallet.load_data(load_cash=False))
+            if token is None:
+                return await measure("accept_receipt", wallet.accept_pending_clear_receipt(event_id))
+
+            # Both journal operations re-enter this lease in the same task.
+            # Keep the verified pending receipt durable before touching the mint.
+            await measure("lock", wallet.acquire_lock())
+            try:
+                receipt = await measure("stage_token", wallet.stage_pasted_clear_token(token))
+                return await measure(
+                    "accept_receipt", wallet.accept_pending_clear_receipt(receipt["event_id"])
+                )
+            finally:
+                await measure("unlock", wallet.release_lock())
+
     try:
-        asyncio.run(acorn_obj.load_data())
-        result = asyncio.run(acorn_obj.accept_pending_clear_receipt(event_id))
+        with collect(timings) as durations:
+            result = asyncio.run(measure("total", accept()))
     except Exception as exc:
+        # Decoder, relay and mint errors can contain bearer material.
+        message = ("Unable to accept Clear token. Keep the token and check balances "
+                   "and history before retrying.") if paste_token else str(exc)
         if json_output:
-            _emit_json({"status": "ERROR", "error": str(exc)})
-            return
-        raise click.ClickException(f"Unable to accept Clear transfer: {exc}") from exc
+            _emit_json({"status": "ERROR", "error": message})
+            raise click.exceptions.Exit(1) from None
+        raise click.ClickException(message) from None
+    finally:
+        if timings:
+            _emit_clear_timings(durations)
 
     if json_output:
         _emit_json(result)
+        return
+    if result.get("already_accepted"):
+        click.echo(f"Already accepted {result['amount']} {result['unit']} from {result['mint']}.")
         return
     click.echo(
         f"Accepted {result['amount']} {result['unit']} into the spendable "

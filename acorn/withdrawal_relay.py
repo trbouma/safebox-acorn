@@ -7,6 +7,7 @@ from contextvars import ContextVar
 import aiohttp
 from stroma import ClientPool, RelayClient, RelayError
 
+from .issue_timing import stage_time
 from .relay_access import options
 
 _current = ContextVar("withdrawal_relay", default=None)
@@ -80,9 +81,10 @@ class _Connection:
             try:
                 async with asyncio.timeout(timeout):
                     if self.socket is None or self.socket.closed:
-                        self.socket = await self.session.ws_connect(
-                            self.url, max_msg_size=4 * 1024 * 1024
-                        )
+                        with stage_time("relay_connect"):
+                            self.socket = await self.session.ws_connect(
+                                self.url, max_msg_size=4 * 1024 * 1024
+                            )
                     elif policy:
                         policy["require_auth"] = False
                     client = RelayClient(
