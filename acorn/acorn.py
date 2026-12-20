@@ -336,6 +336,7 @@ PENDING_SWAPS_LABEL: str = "pending_swaps"
 PENDING_DEPOSITS_LABEL: str = "quote"
 PROOF_PERSISTENCE_PREFLIGHT_LABEL: str = "proof_persistence_preflight"
 CONTINUITY_RECEIPTS_LABEL: str = "continuity_receipts"
+_FEE_RECHECK_SECONDS = 24 * 60 * 60
 WALLET_LOCK_LABEL: str = "lock"
 WALLET_LOCK_LEASE_SECONDS: int = int(os.getenv("ACORN_WALLET_LOCK_LEASE_SECONDS", "300"))
 _PROCESS_WALLET_LOCKS: dict[str, asyncio.Lock] = {}
@@ -429,6 +430,16 @@ class PaymentFees(int):
         )
         instance.lightning_fee_return = int(lightning_fee_return)
         return instance
+
+
+class _FeeConsumesValue(RuntimeError):
+    """The mint's advertised input fee leaves no sats to swap."""
+
+    def __init__(self, amount: int, fee: int):
+        self.fee = fee
+        super().__init__(
+            f"Incoming proofs total {amount} sats cannot cover the mint's {fee} sat input fee"
+        )
 
 
 class RetryablePreSwapError(RuntimeError):
@@ -6855,6 +6866,7 @@ class Acorn:
             if status not in {"provisional", "abandoned"}:
                 raise RuntimeError("Only provisional incoming receipts can be abandoned")
             if status == "provisional":
+                receipt.pop("fee_deferral", None)
                 receipt.update(
                     status="abandoned", token=None, abandoned_at=int(time()),
                     abandonment_reason=reason, previous_status="provisional",
@@ -6898,6 +6910,8 @@ class Acorn:
             )
             if receipt is None:
                 raise RuntimeError(f"Continuity receipt {event_id} was not found")
+            if changes.get("status") in {"mint-confirmed", "terminal-error"}:
+                receipt.pop("fee_deferral", None)
             receipt.update(changes)
             await self.set_wallet_info(
                 CONTINUITY_RECEIPTS_LABEL,
@@ -6940,6 +6954,13 @@ class Acorn:
                 event_id = str(receipt.get("event_id") or "")
                 if event_id not in normalized_ids:
                     continue
+                if "fee_deferral" in changes and (
+                    (receipt.get("status") or "provisional") != "provisional"
+                    or not receipt.get("token") or event_id in found_ids
+                ):
+                    raise RuntimeError("Receipt changed before fee deferral")
+                if changes.get("status") == "mint-confirmed":
+                    receipt.pop("fee_deferral", None)
                 receipt.update(changes)
                 found_ids.add(event_id)
                 updated.append(dict(receipt))
@@ -7065,6 +7086,8 @@ class Acorn:
                 [*self.proofs, *refreshed_proofs]
             )
             self.balance = sum(proof.amount for proof in self.proofs)
+        except _FeeConsumesValue:
+            raise
         except (ValueError, TypeError, RuntimeError, httpx.HTTPError) as exc:
             self.logger.error(
                 "op=accept_continuity_token_batch status=failed receipts=%s error=%s",
@@ -7232,8 +7255,50 @@ class Acorn:
             "error_logged": True,
         }
 
+    async def _fee_deferred_receipts(
+        self,
+        receipts: List[Dict[str, Any]],
+        error: _FeeConsumesValue | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Defer only this exact group. A new compatible transfer can share a fee."""
+        ids = [str(row.get("event_id") or "") for row in receipts]
+        if not all(ids) or len(set(ids)) != len(ids):
+            return []
+        # Keep dedicated recovery operations on their existing retry path.
+        if any(not row.get("amount") or str(row.get("nonce")).startswith("sweep-v1-")
+               for row in receipts):
+            return []
+        group = hashlib.sha256(json.dumps(sorted(ids)).encode()).hexdigest()
+        now = int(time())
+        if error is None:
+            marker = receipts[0].get("fee_deferral")
+            if (not isinstance(marker, dict) or marker.get("group") != group
+                    or type(marker.get("retry_at")) is not int
+                    or not now < marker["retry_at"] <= now + _FEE_RECHECK_SECONDS
+                    or type(marker.get("input_fee")) is not int
+                    or marker["input_fee"] < sum(int(row["amount"]) for row in receipts)
+                    or any(row.get("fee_deferral") != marker for row in receipts)):
+                return []
+        else:
+            marker = {"group": group, "retry_at": now + _FEE_RECHECK_SECONDS, "input_fee": error.fee}
+            try:
+                await self._update_continuity_receipts_batch(ids, fee_deferral=marker)
+            except Exception as exc:
+                self.logger.warning("op=fee_deferral status=pending error_type=%s", type(exc).__name__)
+                return []
+        return [
+            {"event_id": event_id, "amount": int(row["amount"]),
+             "reason": "input_fee_consumes_value", "retry_at": marker["retry_at"],
+             "group_input_fee": marker["input_fee"]}
+            for event_id, row in zip(ids, receipts)
+        ]
+
     async def reconcile_continuity_receipts(self) -> Dict[str, Any]:
-        """Finalize pending receipt proofs with their mints when available."""
+        """Finalize provisional receipts. Fee-deferred sats remain provisional.
+
+        Deferred groups have no positive swap output at the last fee check.
+        Report them separately from pending retries and never count them as credit.
+        """
 
         receipts = await self.get_continuity_receipts(
             include_tokens=True,
@@ -7245,6 +7310,7 @@ class Acorn:
         already_confirmed: List[Dict[str, Any]] = []
         processed_event_ids: set[str] = set()
 
+        deferred: List[Dict[str, Any]] = []
         # Gateway transfers normally arrive as several independently journaled
         # tokens from one application mint. Refresh each same-mint group with a
         # single swap, then replace the receipt journal once. A connectivity or
@@ -7265,7 +7331,17 @@ class Acorn:
                 continue
             batch_groups.setdefault(str(details["mint"]), []).append(receipt)
 
+        eligible_ids = {
+            str(row.get("event_id") or "")
+            for group in batch_groups.values() for row in group
+        }
         for mint, batch_receipts in batch_groups.items():
+            if any(row.get("fee_deferral") for row in batch_receipts):
+                waiting = await self._fee_deferred_receipts(batch_receipts)
+                if waiting:
+                    deferred.extend(waiting)
+                    processed_event_ids.update(row["event_id"] for row in waiting)
+                    continue
             if len(batch_receipts) < 2:
                 continue
             batch_event_ids = [
@@ -7285,6 +7361,12 @@ class Acorn:
                     batch_receipt_count=len(batch_receipts),
                 )
             except Exception as exc:
+                if isinstance(exc, _FeeConsumesValue):
+                    waiting = await self._fee_deferred_receipts(batch_receipts, exc)
+                    if waiting:
+                        deferred.extend(waiting)
+                        processed_event_ids.update(row["event_id"] for row in waiting)
+                        continue
                 reason = str(exc).strip()
                 if self._token_already_spent_error(exc):
                     self.logger.warning(
@@ -7412,6 +7494,11 @@ class Acorn:
                     "message": str(message),
                 })
             except Exception as exc:
+                if isinstance(exc, _FeeConsumesValue) and event_id in eligible_ids:
+                    waiting = await self._fee_deferred_receipts([receipt], exc)
+                    if waiting:
+                        deferred.extend(waiting)
+                        continue
                 reason = str(exc).strip()
                 if self._token_already_spent_error(exc):
                     try:
@@ -7464,8 +7551,11 @@ class Acorn:
                 })
 
         return {
-            "status": "OK" if not pending and not terminal_errors else "PARTIAL",
+            "status": "OK" if not pending and not terminal_errors and not deferred else "PARTIAL",
             "examined_count": len(receipts),
+            "deferred": deferred,
+            "deferred_count": len(deferred),
+            "deferred_amount": sum(item["amount"] for item in deferred),
             "confirmed": confirmed,
             "confirmed_count": len(confirmed),
             "confirmed_amount": sum(item["amount"] for item in confirmed),
@@ -14224,6 +14314,8 @@ class Acorn:
         swap_fee = math.ceil(input_fee_ppk_total / 1000)
         output_amount = swap_amount - swap_fee
         if output_amount <= 0:
+            if normalized_unit == "sat" and all(int(proof.amount) > 0 for proof in incoming_swap_proofs):
+                raise _FeeConsumesValue(swap_amount, swap_fee)
             raise RuntimeError(
                 f"Incoming proofs total {swap_amount} sats cannot cover "
                 f"the mint's {swap_fee} sat input fee"
@@ -15687,6 +15779,8 @@ class Acorn:
                 accepted_amount,
                 mint_fee,
             )
+        except _FeeConsumesValue:
+            raise
         except (ValueError, TypeError, RuntimeError, httpx.HTTPError) as e:
             self.logger.error("op=accept_token status=failed error=%s", e)
             raise RuntimeError(f"Unable to accept token safely: {e}") from e

@@ -133,6 +133,40 @@ The first implementation follows these rules:
 - no automatic retry after an unresolved delivery outcome;
 - no claim of settlement before mint reconciliation.
 
+## When the input fee consumes the receipt
+
+A mint charging 100 fee units per thousand inputs charges 1 sat for a
+single proof after rounding up. A 1-sat receipt would leave zero output.
+Acorn keeps its bearer token in the existing provisional receipt journal.
+It submits no swap and records no credit, loss, or refund. The token remains
+subject to the usual provisional receipt risk.
+
+For ordinary recipient-paid sat receipts, `reconcile_continuity_receipts()`
+uses the mint's advertised keyset fees after checking swap recovery. If the
+total input fee equals or exceeds the value, Acorn saves a verified
+`fee_deferral` marker for that exact group of receipt event IDs. An unchanged
+group skips mint calls until the first reconciliation at least 24 hours later.
+A change to the group, such as a new compatible transfer at the same mint,
+allows immediate reassessment. No background timer runs inside Acorn.
+
+For example, adding a 2-sat receipt with one proof at the same rate gives
+3 sats across two inputs. The combined fee rounds up to 1 sat. A successful
+swap credits **2 sats total**. Acorn never draws on the existing spendable
+balance to cover a receipt's fee.
+
+The reconciliation result remains `PARTIAL` while any receipts are deferred.
+`deferred_count` counts receipts and `deferred_amount` sums their gross sats.
+Each `deferred` item reports the event ID, amount, reason
+`input_fee_consumes_value`, Unix timestamp `retry_at`, and `group_input_fee`.
+The fee applies once to the entire group. Do not sum it across receipts.
+Callers should display deferred value separately from spendable funds and
+use `pending_count` for ordinary retries. Existing journals need no migration.
+
+A failed marker write, uncertain swap, or unreachable mint stays on the
+existing recovery path. Error text alone cannot trigger a deferral.
+Sender-paid receipts, recoverable sweeps and Clear transfers retain their
+existing handling.
+
 ## Follow-on work
 
 The current reconciliation path distinguishes `provisional` and

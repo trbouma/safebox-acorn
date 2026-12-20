@@ -1655,3 +1655,117 @@ async def test_sweep_stops_safely_when_same_second_page_is_saturated(monkeypatch
         )
 
     acorn.set_wallet_info.assert_not_awaited()
+
+
+def fee_wallet(monkeypatch, *, count=1, ppk=100):
+    """Use the real swap fee calculation and an in-memory receipt journal."""
+    import httpx
+
+    acorn = wallet()
+    state = [{"event_id": f"event-{i}", "amount": 1, "unit": "sat",
+              "status": "provisional", "token": serialized_token([proof(1, str(i))])}
+             for i in range(1, count + 1)]
+
+    async def save(label, value, *, verify):
+        assert label == CONTINUITY_RECEIPTS_LABEL and verify
+        state[:] = json.loads(value)
+
+    acorn.get_wallet_info.side_effect = lambda label: json.dumps(state)
+    acorn.set_wallet_info.side_effect = save
+    acorn._preflight_proof_persistence = AsyncMock()
+    acorn._load_pending_swaps = AsyncMock(return_value=[])
+    acorn._upsert_pending_swap = AsyncMock()
+    acorn.add_proofs_obj = AsyncMock()
+    response = httpx.Response(200, request=httpx.Request("GET", MINT + "/v1/keysets"),
+                              json={"keysets": [{"id": KEYSET, "unit": "sat",
+                                                "active": True, "input_fee_ppk": ppk}]})
+    monkeypatch.setattr(httpx.AsyncClient, "get", AsyncMock(return_value=response))
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=AssertionError("unexpected swap")))
+    return acorn, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,ppk", [(1, 100), (2, 1000), (1, 2000)])
+async def test_fee_consumed_receipts_wait_without_losing_proofs(monkeypatch, count, ppk):
+    acorn, state = fee_wallet(monkeypatch, count=count, ppk=ppk)
+    original = [row["token"] for row in state]
+    result = await acorn.reconcile_continuity_receipts()
+    assert result["status"] == "PARTIAL"
+    assert result["deferred_count"] == result["deferred_amount"] == count
+    assert result["pending_count"] == result["confirmed_count"] == result["terminal_error_count"] == 0
+    assert all(row["reason"] == "input_fee_consumes_value" for row in result["deferred"])
+    assert all(token not in json.dumps(result) for token in original)
+    assert [row["token"] for row in state] == original
+    assert all(row["status"] == "provisional" for row in state)
+    assert acorn.balance == 0 and not acorn.proofs
+    acorn.add_tx_history.assert_not_awaited()
+    acorn.add_proofs_obj.assert_not_awaited()
+    acorn._upsert_pending_swap.assert_not_awaited()
+    assert await acorn.reconcile_continuity_receipts() == result
+    acorn._load_pending_swaps.assert_awaited_once()
+    acorn.set_wallet_info.assert_awaited_once()
+    # The next fee check can succeed after a mint fee change.
+    monkeypatch.setattr("acorn.acorn.time", lambda: result["deferred"][0]["retry_at"])
+    acorn.swap_proofs = AsyncMock(return_value=[proof(count, "8")])
+    result = await acorn.reconcile_continuity_receipts()
+    assert result["confirmed_amount"] == count and result["deferred_count"] == 0
+    assert all(row["status"] == "mint-confirmed" and row["token"] is None
+               and not row.get("fee_deferral") for row in state)
+
+
+@pytest.mark.asyncio
+async def test_new_same_mint_receipt_reuses_deferred_proof(monkeypatch):
+    acorn, state = fee_wallet(monkeypatch)
+    await acorn.reconcile_continuity_receipts()
+    state.append({"event_id": "new", "amount": 2, "unit": "sat",
+                  "status": "provisional", "token": serialized_token([proof(2, "2")])})
+    acorn.swap_proofs = AsyncMock(return_value=[proof(2, "3")])
+    result = await acorn.reconcile_continuity_receipts()
+    assert result["confirmed_count"] == 2 and result["confirmed_amount"] == 2
+    assert result["deferred_count"] == result["pending_count"] == 0
+    assert len(acorn.swap_proofs.await_args.args[0]) == 2
+    assert acorn.balance == 2
+    assert (await acorn.reconcile_continuity_receipts())["examined_count"] == 0
+    acorn.swap_proofs.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["journal", "lookalike", "recovery", "sender", "sweep"])
+async def test_only_verified_fee_deferrals_leave_pending_retries(monkeypatch, case):
+    acorn, state = fee_wallet(monkeypatch)
+    if case == "journal":
+        acorn.set_wallet_info.side_effect = RuntimeError("verification failed")
+    elif case == "lookalike":
+        acorn.swap_proofs = AsyncMock(side_effect=RuntimeError(
+            "Incoming proofs total 1 sats cannot cover the mint's 1 sat input fee"))
+    elif case == "recovery":
+        acorn._load_pending_swaps.return_value = [{"input_fingerprint": "unresolved"}]
+    elif case == "sender":
+        state[0].update(fee_payer="sender", recipient_amount=1, receiver_fee=0)
+    else:
+        state[0]["nonce"] = "sweep-v1-test"
+    before = json.dumps(state)
+    result = await acorn.reconcile_continuity_receipts()
+    assert result["pending_count"] == 1
+    assert result["deferred_count"] == result["confirmed_count"] == 0
+    assert json.dumps(state) == before
+    acorn.add_tx_history.assert_not_awaited()
+    acorn.add_proofs_obj.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_mint_can_settle_while_fee_deferred(monkeypatch):
+    acorn, state = fee_wallet(monkeypatch)
+    result = await acorn.reconcile_continuity_receipts()
+    other = "https://other.example"
+    token = TokenV3(token=[TokenV3Token(mint=other, proofs=[proof(4, "4")])],
+                    unit="sat").serialize()
+    state.append({"event_id": "other", "amount": 4, "unit": "sat",
+                  "status": "provisional", "token": token})
+    acorn.accept_token = AsyncMock(return_value=("ok", 4))
+    second = await acorn.reconcile_continuity_receipts()
+    assert second["deferred"] == result["deferred"]
+    assert second["confirmed_amount"] == 4 and second["pending_count"] == 0
+    acorn.accept_token.assert_awaited_once()
+    assert acorn.accept_token.await_args.kwargs["cashu_token"] == token
+    assert state[0]["status"] == "provisional" and state[0]["token"]
