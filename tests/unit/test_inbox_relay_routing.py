@@ -19,7 +19,7 @@ class MemoryPool:
     events: list[Event] = []
     connections: list[list[str]] = []
 
-    def __init__(self, relays):
+    def __init__(self, relays, *, signer=None, require_auth=False):
         self.relays = list(relays)
         type(self).connections.append(self.relays)
 
@@ -211,7 +211,7 @@ async def test_relay_preflight_reports_unavailable_without_hanging(monkeypatch) 
     ended = False
 
     class HangingPool:
-        def __init__(self, relays):
+        def __init__(self, relays, *, signer=None, require_auth=False):
             self.relays = relays
 
         async def __aenter__(self):
@@ -290,3 +290,81 @@ async def test_receive_pool_combines_internal_and_external_inboxes() -> None:
 
     assert relays == ["ws://grove:8080", "wss://federation.example"]
     assert discovery["source"] == "nip17-inbox"
+
+
+def new_wallet(home="wss://inbox.example"):
+    instance = Acorn(
+        nsec=Keys().private_key_bech32(), home_relay=home,
+        relays=["wss://other.example"], mints=["https://mint.example"],
+    )
+    instance.set_wallet_info = AsyncMock()
+    return instance
+
+
+@pytest.mark.asyncio
+async def test_new_wallet_announces_only_its_home_and_can_be_discovered():
+    instance = new_wallet()
+    original = instance.pubkey_hex
+    await instance.create_instance()
+    assert MemoryPool.connections == [[instance.home_relay], [instance.home_relay]]
+    event, = MemoryPool.events
+    assert event.pub_key == instance.pubkey_hex != original
+    assert event.kind == 10050 and event.is_valid()
+    assert event.content == "" and list(event.tags) == [["relay", instance.home_relay]]
+    sender = wallet()
+    result = await sender.resolve_inbox_relays(instance.pubkey_hex, [instance.home_relay])
+    assert result["found"] and result["event_id"] == event.id
+    assert result["relays"] == [instance.home_relay]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("home", [
+    "ws://relay.example", "wss://localhost", "wss://relay.internal", "wss://relay.local",
+    "wss://192.168.1.1", "wss://[::1]", "wss://relay.example/private",
+    "wss://relay.example?token=secret", "wss://user:secret@relay.example",
+])
+async def test_private_home_is_never_advertised(home):
+    await new_wallet(home).create_instance()
+    assert not MemoryPool.connections
+
+
+@pytest.mark.asyncio
+async def test_no_inbox_writes_on_reuse_recovery_or_opt_out():
+    instance = new_wallet()
+    await instance.create_instance(publish_inbox=False)
+    await instance.create_instance(seed_phrase=instance.seed_phrase)
+    instance.get_wallet_config = AsyncMock(return_value=None)
+    await instance.create_instance(keepkey=True)
+    instance.get_wallet_config.return_value = {"existing": True}
+    await instance.create_instance(keepkey=True)
+    assert not MemoryPool.connections
+
+
+@pytest.mark.asyncio
+async def test_failed_metadata_write_does_not_announce():
+    instance = new_wallet()
+    instance.set_wallet_info.side_effect = RuntimeError("write failed")
+    with pytest.raises(RuntimeError, match="write failed"):
+        await instance.create_instance()
+    assert not MemoryPool.connections
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error", "timeout", "unconfirmed"])
+async def test_optional_announcement_cannot_break_wallet_creation(monkeypatch, failure):
+    instance = new_wallet()
+
+    async def publish(*args, **kwargs):
+        instance.set_wallet_info.assert_awaited_once()
+        if failure == "error":
+            raise OSError("private connection detail")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        return {"event_id": "unconfirmed"}
+
+    monkeypatch.setattr(acorn_module, "TRANSFER_RELAY_TIMEOUT_SECONDS", 0.05)
+    instance.publish_inbox_relays = AsyncMock(side_effect=publish)
+    result = await asyncio.wait_for(instance.create_instance(), timeout=1)
+    assert result == instance.privkey_bech32
+    instance.publish_inbox_relays.assert_awaited_once()
+    instance.set_wallet_info.assert_awaited_once()

@@ -855,6 +855,30 @@ class Acorn:
             "reason": None,
         }
 
+    async def _announce_new_inbox(self) -> None:
+        """Best effort, only for a fresh identity. Never fan out to discovery peers."""
+        # A home URL can include private routing information or an access token.
+        # Only advertise a plain secure DNS origin, never a path or credentials.
+        home = self.home_relay
+        if not isinstance(home, str) or not re.fullmatch(
+            r"wss://(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
+            r"[a-zA-Z]{2,63}(?::443)?/?", home
+        ) or not is_public_relay_url(home):
+            return
+
+        relay = home.rstrip("/")
+        try:
+            async with asyncio.timeout(TRANSFER_RELAY_TIMEOUT_SECONDS):
+                sent = await self.publish_inbox_relays([relay], publish_relays=[relay])
+                observed = await self.resolve_inbox_relays(self.pubkey_hex, lookup_relays=[relay])
+                if observed.get("event_id") == sent["event_id"]:
+                    return
+        except Exception as exc:
+            # Do not log exception text, which may contain connection details.
+            self.logger.warning("op=new_inbox status=failed error=%s", type(exc).__name__)
+            return
+        self.logger.warning("op=new_inbox status=unconfirmed")
+
     async def publish_inbox_relays(
         self,
         inbox_relays: List[str],
@@ -1586,11 +1610,15 @@ class Acorn:
         name: str = "wallet",
         seed_phrase: str | None = None,
         retain_seed_phrase: bool = True,
+        *,
+        publish_inbox: bool = True,
     ):
+        """Advertise only a newly generated identity, never a supplied seed or key."""
         out_msg = "This is another instance"
         access_key_digest = hashlib.sha256()
         if keepkey==False:
-            if seed_phrase is None:
+            new_identity = seed_phrase is None
+            if new_identity:
                 seed_phrase, generated_nsec = generate_seed_phrase_and_nsec()
             else:
                 generated_nsec = recover_nsec_from_seed(seed_phrase)
@@ -1618,7 +1646,8 @@ class Acorn:
             self.access_key = generate_access_key_from_hex(access_key_hash)
             self.logger.debug("op=create_instance status=wallet_metadata_created npub=%s", self.pubkey_bech32)
             await self.set_wallet_info(label=name,label_info=json.dumps(self.acorn_tags))
-            # await self.set_wallet_config()
+            if new_identity and publish_inbox:
+                await self._announce_new_inbox()
         else:
             #keepkey = true # we already have a private key
             # need to check if a profile exists, if not create one

@@ -429,7 +429,11 @@ def test_init_can_generate_selected_mnemonic_length(
             self.pubkey_bech32 = keys.public_key_bech32()
             self.pubkey_hex = keys.public_key_hex()
 
-        async def create_instance(self, keepkey=False, seed_phrase=None):
+        async def _announce_new_inbox(self):
+            observed["announced"] = True
+
+        async def create_instance(self, keepkey=False, seed_phrase=None, publish_inbox=True):
+            assert keepkey or not publish_inbox
             observed["keepkey"] = keepkey
             observed["seed_phrase"] = seed_phrase
             self.seed_phrase = seed_phrase
@@ -450,6 +454,7 @@ def test_init_can_generate_selected_mnemonic_length(
     )
 
     assert result.exit_code == 0
+    assert observed["announced"]
     assert len(observed["seed_phrase"].split()) == word_count
     assert Mnemonic("english").check(observed["seed_phrase"])
     assert observed["keepkey"] is False
@@ -554,7 +559,14 @@ def _prepare_successful_init(monkeypatch, tmp_path):
             self.pubkey_bech32 = "npub1generatedpublic"
             self.pubkey_hex = "11" * 32
 
-        async def create_instance(self, keepkey=False):
+        announced = 0
+
+        async def _announce_new_inbox(self):
+            assert cli.config_obj["nsec"] == secret_nsec
+            type(self).announced += 1
+
+        async def create_instance(self, keepkey=False, publish_inbox=True):
+            assert keepkey or not publish_inbox
             return secret_nsec
 
         async def load_data(self):
@@ -566,6 +578,27 @@ def _prepare_successful_init(monkeypatch, tmp_path):
     cli.CONFIG_FILE_EXISTED = False
     cli.NSEC = None
     return cli, secret_nsec, secret_phrase
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_init_inbox_after_config(monkeypatch, tmp_path, skip):
+    cli, _, _ = _prepare_successful_init(monkeypatch, tmp_path)
+    args = ["--force", "--json"] + (["--no-publish-inbox"] if skip else [])
+    result = CliRunner().invoke(cli.init, args)
+    assert result.exit_code == 0, result.output
+    assert cli.Acorn.announced == (0 if skip else 1)
+
+
+def test_init_does_not_advertise_before_config_saved(monkeypatch, tmp_path):
+    cli, _, _ = _prepare_successful_init(monkeypatch, tmp_path)
+
+    def cannot_save():
+        raise OSError("config unavailable")
+
+    monkeypatch.setattr(cli, "write_config", cannot_save)
+    result = CliRunner().invoke(cli.init, ["--force", "--json"])
+    assert isinstance(result.exception, OSError)
+    assert cli.Acorn.announced == 0
 
 
 def test_init_json_redacts_recovery_by_default(monkeypatch, tmp_path):
@@ -620,6 +653,7 @@ def test_init_import_nsec_uses_one_hidden_entry(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     assert imported_nsec not in result.output
+    assert cli.Acorn.announced == 0
     assert "Repeat nsec private key" not in result.output
 
 
@@ -755,6 +789,9 @@ def test_init_uses_code_defaults_not_existing_config_defaults(monkeypatch, tmp_p
 
         async def get_wallet_config(self):
             return {}
+
+        async def _announce_new_inbox(self):
+            pass
 
         async def create_instance(self, **kwargs):
             return self.privkey_bech32

@@ -607,6 +607,12 @@ mnemonic by default. Select a 24-word mnemonic explicitly when desired:
 acorn init --words 24
 ```
 
+For a new Acorn-generated key, Acorn announces its public home relay as a
+signed NIP-17 inbox. This lets a sender who knows your npub and relay find
+where to send Cash or Clear credits. Use `acorn init --no-publish-inbox`
+to skip the announcement. Check it with `acorn inbox-relays`.
+[Inbox privacy and delivery](docs/TOKEN-DELIVERY-RELAY-ROUTING.md)
+
 Both valid 12-word and 24-word Acorn mnemonics are accepted by `acorn recover`.
 The word-count option applies only to newly generated keys; it cannot be
 combined with imported keys, `--keepkey`, or `--entropy`.

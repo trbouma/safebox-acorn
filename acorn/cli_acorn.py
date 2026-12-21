@@ -698,8 +698,12 @@ def info(ctx, json_output):
     is_flag=True,
     help="Include the seed phrase and nsec in JSON output. Requires --json.",
 )
-
-def init(import_nsec, nsec_file, use_entropy, words, keepkey, homerelay, mint, force, json_output, include_recovery):
+@click.option(
+    "--no-publish-inbox",
+    is_flag=True,
+    help="Skip advertising a newly generated wallet’s home relay for direct payments.",
+)
+def init(import_nsec, nsec_file, use_entropy, words, keepkey, homerelay, mint, force, json_output, include_recovery, no_publish_inbox):
     if include_recovery and not json_output:
         raise click.ClickException("--include-recovery requires --json")
     if use_entropy and (import_nsec or nsec_file):
@@ -863,6 +867,10 @@ def init(import_nsec, nsec_file, use_entropy, words, keepkey, homerelay, mint, f
 
     try:
         create_kwargs = {"keepkey": keepkey}
+        # CLI creation has a later commit point than SDK creation. Wait for
+        # wallet readback and local persistence before advertising the inbox.
+        if key_source == "acorn_generated":
+            create_kwargs["publish_inbox"] = False
         if supplied_seed_phrase is not None:
             create_kwargs["seed_phrase"] = supplied_seed_phrase
         initialized_nsec = asyncio.run(acorn_obj.create_instance(**create_kwargs))
@@ -928,6 +936,8 @@ def init(import_nsec, nsec_file, use_entropy, words, keepkey, homerelay, mint, f
     config_obj['mints'] = init_mints
 
     write_config()
+    if key_source == "acorn_generated" and not no_publish_inbox:
+        asyncio.run(acorn_obj._announce_new_inbox())
 
     if json_output:
         result = {

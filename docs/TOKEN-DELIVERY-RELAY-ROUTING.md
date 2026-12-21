@@ -42,6 +42,36 @@ signed kind `10050` event authored by the requested recipient and selects the
 newest valid event. Operators should keep this list small and include only
 relays that an outside sender can reach.
 
+### New wallets
+
+When `Acorn.create_instance()` generates a fresh key, it attempts to publish
+a signed kind `10050` after writing wallet metadata. The CLI waits until it
+has read back the wallet and saved the local configuration. This applies to
+`acorn init` and `acorn init --words 12|24`. Use `publish_inbox=False` in
+Python or `--no-publish-inbox` in the CLI to opt out.
+
+The announcement publicly associates the wallet's npub with one relay.
+Acorn publishes it only on the home relay. A sender needs to know where to
+look. Automatic publication accepts a plain public-style WSS hostname on
+the default port, such as `wss://spurline.safebox.dev`. It skips IP literals,
+local names, credentials, paths and query strings. Hostname checks cannot
+establish outside reachability. Opt out for a private network that uses a
+public-looking name.
+
+Acorn checks the signed event ID on readback. A failure or timeout logs a
+warning and leaves the wallet usable. Check with `acorn inbox-relays` before
+sharing the npub. To retry on the same relay, substitute your own hostname
+in both places below.
+
+```sh
+acorn inbox-relays --publish-relay wss://spurline.safebox.dev wss://spurline.safebox.dev
+```
+
+Loading, importing, recovering, reusing a key or supplying a seed phrase or
+external entropy never triggers an automatic announcement. This preserves
+existing routing choices. Applications that prepare a new wallet using a
+supplied phrase can explicitly publish after committing the wallet.
+
 Publish a wallet's external inbox relays with:
 
 ```sh

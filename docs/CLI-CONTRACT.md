@@ -434,6 +434,12 @@ The `--direct` option is for debugging and legacy compatibility. It publishes a
 sender-authored direct kind `7378` event instead of a default NIP-59 kind `1059`
 gift wrap.
 
+By default, `acorn init` advertises a newly generated key's public home
+relay after saving the configuration. Use `--no-publish-inbox` to opt out.
+Imports, external entropy and recovery leave inbox routing untouched.
+Publication is best effort. Successful initialization alone does not confirm
+delivery readiness. See [inbox routing](TOKEN-DELIVERY-RELAY-ROUTING.md).
+
 `acorn inbox-relays [RELAY]...` publishes the wallet's signed NIP-17 kind
 `10050` external inbox relay list. With no relay arguments, it resolves and
 shows the current record. `--publish-relay` may be repeated to control the

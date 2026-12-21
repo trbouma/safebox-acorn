@@ -787,6 +787,12 @@ Options:
 
 Creates or initializes an account and writes local bootstrap configuration. Existing-account replacement is sensitive. Use hidden import/entropy prompts rather than command-line secrets; `--include-recovery` deliberately exposes secrets in JSON. Back up the relay and derivation mode as well as the key.
 
+For newly generated keys, Acorn publishes a signed inbox announcement on
+the public home relay after saving the wallet. This links the npub to the
+relay for direct Cash and Clear payments. Use `--no-publish-inbox` to opt out.
+Check the result with `acorn inbox-relays`. Imports and recovery preserve
+existing inbox settings.
+
 ```text
 Usage: acorn init [OPTIONS]
 
@@ -813,6 +819,8 @@ Options:
   --json                Emit JSON output.
   --include-recovery    Include the seed phrase and nsec in JSON output.
                         Requires --json.
+  --no-publish-inbox    Skip advertising a newly generated wallet’s home
+                        relay for direct payments.
   --help                Show this message and exit.
 ```
 

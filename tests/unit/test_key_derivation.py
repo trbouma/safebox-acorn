@@ -79,7 +79,9 @@ async def test_generated_instance_stores_original_recoverable_phrase():
     )
     wallet.set_wallet_info = AsyncMock()
 
+    wallet._announce_new_inbox = AsyncMock()
     generated_nsec = await wallet.create_instance()
+    wallet._announce_new_inbox.assert_awaited_once_with()
 
     assert wallet.seed_phrase
     assert recover_nsec_from_seed(wallet.seed_phrase) == generated_nsec
