@@ -56,6 +56,11 @@ existing Cash display entry, loading Cash proofs if the snapshot is missing.
 Snapshot failures are best-effort. Cached balances never authorize spending.
 
 
+An opt-in [Clear payment with change](docs/CLEAR-PAYMENT-WITH-CHANGE.md)
+can split a larger incoming token in one recoverable mint swap. Only the
+price enters the receiving wallet. The payer gets a fresh token for the
+remainder.
+
 [Read the Clear Transfer Wallet Milestone](./docs/CLEAR-TRANSFER-WALLET-MILESTONE-2026-08-17.md).
 
 Record listings request up to 1,024 relay events by default. This is a

@@ -6489,6 +6489,16 @@ class Acorn:
         quote, _ = await select(self, mint, "sat", amount, max_fee)
         return quote
 
+    async def accept_clear_payment_with_change(
+        self, journal, operation_id: str, token: str, *, mint: str, unit: str,
+        keyset: str, price: int, max_tender: int, request_digest: str,
+    ):
+        """Accept a Clear overpayment or recover its original result with identical arguments."""
+        from .clear_split import accept
+        return await accept(self, journal, operation_id, token, mint=mint, unit=unit,
+                            keyset=keyset, price=price, max_tender=max_tender,
+                            request_digest=request_digest)
+
     async def quote_clear_funding(self, mint: str, unit: str, amount: int, *, max_fee: int):
         """Quote a net credit amount for one exact Clear mint and CMU."""
         from .funding import select
