@@ -56,6 +56,11 @@ existing Cash display entry, loading Cash proofs if the snapshot is missing.
 Snapshot failures are best-effort. Cached balances never authorize spending.
 
 
+[Cashu payments with satoshi change](docs/CASH-PAYMENT-WITH-CHANGE.md)
+let a service accept a larger sat token, keep its price and return the
+remainder after a capped mint fee. The payer can reuse the change without
+a Lightning invoice.
+
 An opt-in [Clear payment with change](docs/CLEAR-PAYMENT-WITH-CHANGE.md)
 can split a larger incoming token in one recoverable mint swap. Only the
 price enters the receiving wallet. The payer gets a fresh token for the

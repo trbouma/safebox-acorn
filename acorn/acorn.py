@@ -6489,6 +6489,16 @@ class Acorn:
         quote, _ = await select(self, mint, "sat", amount, max_fee)
         return quote
 
+    async def accept_cash_payment_with_change(
+        self, journal, operation_id: str, token: str, *, mint: str,
+        keyset: str, price: int, max_tender: int, max_fee: int, request_digest: str,
+    ):
+        """Split incoming sat proofs once. The payer covers the capped mint fee."""
+        from .cash_split import accept
+        return await accept(self, journal, operation_id, token, mint=mint,
+                            keyset=keyset, price=price, max_tender=max_tender,
+                            max_fee=max_fee, request_digest=request_digest)
+
     async def accept_clear_payment_with_change(
         self, journal, operation_id: str, token: str, *, mint: str, unit: str,
         keyset: str, price: int, max_tender: int, request_digest: str,

@@ -31,12 +31,17 @@ class LocalMint:
         self.url = "https://" + unit + ".invalid"
         self.key = PrivateKey()
         self.fee = int(unit == CASH)
+        self.rate = None
         self.spent = set()
         self.signed = {}
         self.count = 0
         self.supported = True
         self.interrupt = True
         self.damage = None
+
+    @property
+    def input_fee_ppk(self):
+        return self.fee * 1000 if self.rate is None else self.rate
 
     def seed(self):
         secret = "disposable-" + self.unit
@@ -52,7 +57,7 @@ class LocalMint:
             return response(nuts={"9": {"supported": self.supported}})
         if path == "/v1/keysets":
             return response(keysets=[dict(id=self.id, unit=self.unit, active=True,
-                                          input_fee_ppk=self.fee * 1000)])
+                                          input_fee_ppk=self.input_fee_ppk)])
         if path == "/v1/keys/" + self.id:
             keys = {str(2**n): self.key.pubkey.serialize().hex() for n in range(8)}
             return response(keysets=[dict(id=self.id, keys=keys)])
@@ -87,7 +92,7 @@ class LocalMint:
             assert y not in self.spent and y not in ys
             ys.add(y)
         assert sum(p["amount"] for p in body["inputs"]) == (
-            sum(o["amount"] for o in outputs) + len(ys) * self.fee)
+            sum(o["amount"] for o in outputs) + (len(ys) * self.input_fee_ppk + 999) // 1000)
         for o in outputs:
             assert o["id"] == self.id and o["B_"] not in self.signed
             point = PublicKey(bytes.fromhex(o["B_"]), raw=True)

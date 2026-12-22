@@ -1,4 +1,4 @@
-"""Opt-in, zero-fee incoming Clear splits. Never spend the receiving wallet's balance."""
+"""Zero-fee Clear splits and the shared one-submission payment journal."""
 
 import json
 import os
@@ -53,10 +53,8 @@ def _reference(wallet, operation_id):
     return _digest(wallet.pubkey_hex, operation_id)
 
 
-class ClearSplitJournal:
+class _SplitJournal:
     """Single-host encrypted SQLite journal. Use one authoritative file per receiver."""
-
-    _seal = b"acorn-clear-split-v1"
 
     def __init__(self, path, key, *, create=False):
         self._uri = Path(path).absolute().as_uri() + "?mode=rw"
@@ -123,15 +121,30 @@ class ClearSplitJournal:
         return row
 
 
-def _validate(wallet, token, mint, unit, keyset, price, max_tender):
+class ClearSplitJournal(_SplitJournal):
+    """Authoritative encrypted journal for Clear splits."""
+
+    _seal = b"acorn-clear-split-v1"
+
+
+def _validate(wallet, token, mint, unit, keyset, price, max_tender, *, cash=False):
     if (
         type(price) is not int
         or type(max_tender) is not int
         or not 0 < price < max_tender <= 2**53 - 1
     ):
         raise ValueError("Require a positive price and a larger bounded tender limit")
+    asset = "sat" if cash else "Clear"
     if not all(isinstance(v, str) for v in (mint, unit, keyset)):
-        raise ValueError("Expected string Clear offer identifiers")
+        raise ValueError(f"Expected string {asset} offer identifiers")
+    if cash:
+        valid_asset = unit == "sat" and re.fullmatch(
+            r"00[0-9a-f]{14}|01[0-9a-f]{64}", keyset
+        )
+    else:
+        valid_asset = re.fullmatch(r"cmu-[0-9a-f]{16}", unit) and re.fullmatch(
+            r"01[0-9a-f]{64}", keyset
+        )
     url = urlsplit(mint)
     if (
         not url.hostname
@@ -140,10 +153,13 @@ def _validate(wallet, token, mint, unit, keyset, price, max_tender):
         or url.username is not None
         or normalize_mint_url(mint) != mint
         or (url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1"))
-        or not re.fullmatch(r"cmu-[0-9a-f]{16}", unit)
-        or not re.fullmatch(r"01[0-9a-f]{64}", keyset)
+        or not valid_asset
     ):
-        raise ValueError("Expected trusted Clear mint, CMU and full keyset")
+        raise ValueError(
+            "Expected trusted sat mint and full keyset"
+            if cash
+            else "Expected trusted Clear mint, CMU and full keyset"
+        )
     if (
         not isinstance(token, str)
         or len(token) > 8192
@@ -154,7 +170,7 @@ def _validate(wallet, token, mint, unit, keyset, price, max_tender):
         decoded = decode_cashu_token(token)
     except ValueError:
         # Do not chain decoder exceptions containing bearer material.
-        raise ValueError("Invalid Clear token encoding") from None
+        raise ValueError(f"Invalid {asset} token encoding") from None
     proofs = decoded.get_proofs()
     if (
         decoded.unit != unit
@@ -165,11 +181,12 @@ def _validate(wallet, token, mint, unit, keyset, price, max_tender):
             or p.amount <= 0
             or not p.secret
             or not re.fullmatch(r"0[23][0-9a-f]{64}", p.C)
+            or (cash and p.secret.lstrip().startswith("["))
             or p.witness
             for p in proofs
         )
     ):
-        raise ValueError("Token does not match the expected Clear offer")
+        raise ValueError(f"Token does not match the expected {asset} offer")
     total = sum(p.amount for p in proofs)
     if not price < total <= max_tender:
         raise ValueError("Split requires overpayment within the approved limit")
@@ -196,8 +213,15 @@ async def _prepare(wallet, intent, ys):
         or sweep._fee(active[0]) != 0
     ):
         raise ValueError("Require the selected active, zero-fee Clear keyset")
+    return await _prepare_swap(wallet, intent, ys, fee=0)
+
+
+async def _prepare_swap(wallet, intent, ys, *, fee, input_amounts=()):
+    mint, unit, keyset = (intent[k] for k in ("mint", "unit", "keyset"))
     payment = wallet.powers_of_2_sum(intent["charged"])
-    amounts = payment + wallet.powers_of_2_sum(intent["received"] - intent["charged"])
+    amounts = payment + wallet.powers_of_2_sum(
+        intent["received"] - intent["charged"] - fee
+    )
     async with httpx.AsyncClient(timeout=15) as client:
         info = await client.get(mint + "/v1/info")
         info.raise_for_status()
@@ -206,19 +230,9 @@ async def _prepare(wallet, intent, ys):
         response = await client.get(mint + "/v1/keys/" + keyset)
         response.raise_for_status()
         keys = wallet._validated_swap_keys(response.json(), keyset, unit=unit)
-        if any(str(amount) not in keys for amount in amounts):
+        if any(str(amount) not in keys for amount in (*amounts, *input_amounts)):
             raise ValueError("Unsupported split denomination")
-        states = await checkstate(
-            client,
-            url=mint + "/v1/checkstate",
-            json={"Ys": ys},
-            headers={"Content-Type": "application/json"},
-        )
-        entries = states.json()["states"]
-        if len(entries) != len(ys) or {r["Y"]: r["state"] for r in entries} != dict.fromkeys(
-            ys, "UNSPENT"
-        ):
-            raise ValueError("Split inputs must all be unspent")
+        await _require_unspent(client, mint, ys)
     outputs, recovery = [], []
     for amount in amounts:
         secret = secrets.token_hex(32)
@@ -226,7 +240,9 @@ async def _prepare(wallet, intent, ys):
         output = {"id": keyset, "amount": amount, "B_": point.serialize().hex()}
         outputs.append(output)
         recovery.append(
-            dict(output, secret=secret, r=factor.private_key.hex(), Y=y.serialize().hex())
+            dict(
+                output, secret=secret, r=factor.private_key.hex(), Y=y.serialize().hex()
+            )
         )
     if len({o["B_"] for o in outputs}) != len(outputs):
         raise RuntimeError("Duplicate blinded output")
@@ -239,6 +255,20 @@ async def _prepare(wallet, intent, ys):
     }
 
 
+async def _require_unspent(client, mint, ys):
+    states = await checkstate(
+        client,
+        url=mint + "/v1/checkstate",
+        json={"Ys": ys},
+        headers={"Content-Type": "application/json"},
+    )
+    entries = states.json()["states"]
+    if len(entries) != len(ys) or {
+        r["Y"]: r["state"] for r in entries
+    } != dict.fromkeys(ys, "UNSPENT"):
+        raise ValueError("Split inputs must all be unspent")
+
+
 def _signed(wallet, kind, payload):
     content = NIP44Encrypt(wallet.k).encrypt(
         payload.model_dump_json(by_alias=True, exclude_none=True),
@@ -249,9 +279,7 @@ def _signed(wallet, kind, payload):
     return event
 
 
-def _publication(wallet, row, proofs):
-    from acorn.acorn import CLEAR_HISTORY_KIND, CLEAR_PROOF_KIND
-
+def _partition(wallet, row, proofs, fee):
     swap, intent = row["swap"], row["intent"]
     mint, unit = intent["mint"], intent["unit"]
     # NUT-09 may reorder even identically denominated outputs.
@@ -259,9 +287,10 @@ def _publication(wallet, row, proofs):
     ordered = [by_secret[m["secret"]] for m in swap["recovery"]]
     cut = swap["payment_count"]
     earned, returned = ordered[:cut], ordered[cut:]
-    change = intent["received"] - intent["charged"]
+    change = intent["received"] - intent["charged"] - fee
     if (
-        len(by_secret) != len(ordered)
+        len(proofs) != len(ordered)
+        or len(by_secret) != len(ordered)
         or sum(p.amount for p in earned) != intent["charged"]
         or sum(p.amount for p in returned) != change
         or any(p.id != intent["keyset"] for p in ordered)
@@ -270,7 +299,18 @@ def _publication(wallet, row, proofs):
     token = encode_cashu_token(
         TokenV3(token=[TokenV3Token(mint=mint, proofs=returned)], unit=unit), "cashuB"
     )
-    state = wallet._validate_clear_proof_state({"mint": mint, "unit": unit, "proofs": earned})
+    return earned, token
+
+
+def _publication(wallet, row, proofs):
+    from acorn.acorn import CLEAR_HISTORY_KIND, CLEAR_PROOF_KIND
+
+    intent = row["intent"]
+    mint, unit = intent["mint"], intent["unit"]
+    earned, token = _partition(wallet, row, proofs, fee=0)
+    state = wallet._validate_clear_proof_state(
+        {"mint": mint, "unit": unit, "proofs": earned}
+    )
     event = _signed(wallet, CLEAR_PROOF_KIND, state)
     entry = wallet._validate_clear_history(
         {
@@ -343,10 +383,72 @@ async def accept(
     max_tender,
     request_digest,
 ):
-    if not isinstance(request_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", request_digest):
+    if isinstance(journal, _SplitJournal) and not isinstance(
+        journal, ClearSplitJournal
+    ):
+        raise TypeError("Require a Clear split journal")
+    return await _execute(
+        wallet,
+        journal,
+        operation_id,
+        token,
+        mint=mint,
+        unit=unit,
+        keyset=keyset,
+        price=price,
+        max_tender=max_tender,
+        request_digest=request_digest,
+        prepare=_prepare,
+        publication=_publication,
+        deliver=_deliver,
+        result=_result,
+    )
+
+
+async def _deliver(wallet, journal, row, _resumed):
+    for event in row["events"]:
+        await _publish(wallet, event)
+    await wallet._publish_balance_snapshot_best_effort(refresh_clear=True)
+    return journal._save(
+        {
+            "ref": row["ref"],
+            "intent": row["intent"],
+            "state": "complete",
+            "proof_event_id": row["events"][0]["id"],
+            "history_event_id": row["events"][1]["id"],
+            "change_token": row["change_token"],
+        },
+        row,
+    )
+
+
+async def _execute(
+    wallet,
+    journal,
+    operation_id,
+    token,
+    *,
+    mint,
+    unit,
+    keyset,
+    price,
+    max_tender,
+    request_digest,
+    prepare,
+    publication,
+    deliver,
+    result,
+    max_fee=None,
+):
+    """Share the one-submission state machine without changing Clear journal rows."""
+    if not isinstance(request_digest, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", request_digest
+    ):
         raise ValueError("Expected a SHA-256 request digest")
     ref = _reference(wallet, operation_id)
-    proofs, ys, received = _validate(wallet, token, mint, unit, keyset, price, max_tender)
+    proofs, ys, received = _validate(
+        wallet, token, mint, unit, keyset, price, max_tender, cash=max_fee is not None
+    )
     intent = {
         "mint": mint,
         "unit": unit,
@@ -359,19 +461,22 @@ async def accept(
         "receiver": wallet.pubkey_hex,
         "relay": wallet.home_relay,
     }
+    if max_fee is not None:
+        intent["max_fee"] = max_fee
+        intent["input_amounts"] = [p.amount for p in proofs]
     row = journal._get(ref)
     if row is not None:
         if row["intent"] != intent:
             raise ValueError("Split does not match original operation")
         if row["state"] == "complete":
-            return _result(row)
+            return result(row)
     await wallet.acquire_lock()
     try:
         row = journal._get(ref)
         if row is not None and row["intent"] != intent:
             raise ValueError("Split does not match original operation")
         if row is None:
-            swap = await _prepare(wallet, intent, ys)
+            swap = await prepare(wallet, intent, ys)
             await wallet._withdrawal_preflight()
             row = journal._save(
                 {"ref": ref, "intent": intent, "state": "swapping", "swap": swap}, None
@@ -387,32 +492,25 @@ async def accept(
                     )
                     response.raise_for_status()
             except httpx.HTTPError:
-                raise SplitPendingError("Swap outcome uncertain. Resume the same split.") from None
+                raise SplitPendingError(
+                    "Swap outcome uncertain. Resume the same split."
+                ) from None
         try:
+            resumed_publication = row["state"] == "publishing"
             if row["state"] == "swapping":
                 # Restore even on the fast path: verify the mint retained both
                 # output sets and all input/output states before crediting funds.
                 restored = await sweep_restore._restored(wallet, row["swap"])
-                row = journal._save(_publication(wallet, row, restored), row)
+                row = journal._save(publication(wallet, row, restored), row)
             if row["state"] == "publishing":
-                for event in row["events"]:
-                    await _publish(wallet, event)
-                await wallet._publish_balance_snapshot_best_effort(refresh_clear=True)
-                row = journal._save(
-                    {
-                        "ref": ref,
-                        "intent": intent,
-                        "state": "complete",
-                        "proof_event_id": row["events"][0]["id"],
-                        "history_event_id": row["events"][1]["id"],
-                        "change_token": row["change_token"],
-                    },
-                    row,
-                )
-            return _result(row)
+                row = await deliver(wallet, journal, row, resumed_publication)
+            return result(row)
         except SplitPendingError:
             raise
         except Exception:  # noqa: BLE001 - never surface bearer material after submission
-            raise SplitPendingError("Incomplete Clear split. Resume the same operation.") from None
+            asset = "Cash" if max_fee is not None else "Clear"
+            raise SplitPendingError(
+                f"Incomplete {asset} split. Resume the same operation."
+            ) from None
     finally:
         await wallet.release_lock()
