@@ -1,4 +1,4 @@
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
 import asyncio, json, requests
 from time import sleep, time, monotonic
 import secrets
@@ -7707,6 +7707,57 @@ class Acorn:
             if lock_acquired:
                 await self.release_lock()
 
+    @staticmethod
+    async def check_token_status(
+        cashu_token: str, *, fetch_states: Callable[[str, list[str]], Awaitable[dict]]
+    ) -> str:
+        """Read NUT-07 status without staging a receipt or touching wallet state.
+
+        The caller enforces its mint trust and network policy. fetch_states receives
+        an untrusted mint base and public Ys only, and returns the JSON response.
+        UNSPENT is not a signature check or a reservation. Invalid responses raise.
+        """
+        token = decode_cashu_token(cashu_token)
+        mints = token.get_mints()
+        proofs = token.get_proofs()
+        if (len(mints) != 1 or not 1 <= len(proofs) <= 4096
+                or any(not group.mint or not group.proofs for group in token.token)
+                or any(not p.secret or p.amount <= 0 for p in proofs)):
+            raise ValueError("Expected a single-mint token with valid proofs")
+        ys = [Acorn._canonical_proof_y(proof) for proof in proofs]
+        expected = set(ys)
+        if len(expected) != len(ys):
+            raise ValueError("Duplicate token proof")
+        payload = await fetch_states(mints[0].rstrip("/"), ys)
+        rows = payload.get("states") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(expected):
+            raise ValueError("Incomplete mint proof states")
+        states = set()
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("Y"), str)
+                    or row["Y"] not in expected
+                    or row.get("state") not in ("SPENT", "PENDING", "UNSPENT")):
+                raise ValueError("Invalid mint proof states")
+            expected.remove(row["Y"])
+            states.add(row["state"])
+        if "PENDING" in states:
+            return "PENDING"
+        if len(states) > 1:
+            return "PARTIALLY_SPENT"
+        return states.pop()
+
+    @staticmethod
+    def _pasted_clear_event_id(token: str) -> str:
+        return hashlib.sha256(
+            b"safebox-pasted-clear-token-v1\x00" + token.encode("utf-8")
+        ).hexdigest()
+
+    async def get_pasted_clear_receipt(self, cashu_token: str) -> dict | None:
+        """Look up an existing pasted receipt without creating one or exposing tokens."""
+        event_id = self._pasted_clear_event_id(normalize_cashu_token(cashu_token))
+        return next((row for row in await self.get_clear_receipts()
+                     if row["event_id"] == event_id), None)
+
     async def stage_pasted_clear_token(
         self,
         cashu_token: str,
@@ -7735,9 +7786,7 @@ class Acorn:
 
         unit = self._normalize_clear_unit(token_obj.unit)
 
-        event_id = hashlib.sha256(
-            b"safebox-pasted-clear-token-v1\x00" + token.encode("utf-8")
-        ).hexdigest()
+        event_id = self._pasted_clear_event_id(token)
         return await self._store_clear_receipt(
             event_id=event_id,
             sender_pubkey="",
