@@ -5957,6 +5957,27 @@ class Acorn:
         return release_result
 
         
+    def app_records(self, app_id: str, account_id: str):
+        """Bind a trusted gateway to one Acorn Connect application collection."""
+        from .app_records import AppRecords
+        return AppRecords(self, app_id, account_id)
+
+    async def put_app_record(self, app_id: str, account_id: str, record_id: str, payload: dict,
+                             *, record_type: str, idempotency_key: str):
+        return await self.app_records(app_id, account_id).put(
+            record_id, payload, record_type=record_type, idempotency_key=idempotency_key)
+
+    async def get_app_record(self, app_id: str, account_id: str, record_id: str):
+        return await self.app_records(app_id, account_id).get(record_id)
+
+    async def list_app_records(self, app_id: str, account_id: str):
+        return await self.app_records(app_id, account_id).list()
+
+    async def update_app_record(self, app_id: str, account_id: str, record_id: str, payload: dict,
+                                *, expected_version: int, idempotency_key: str):
+        return await self.app_records(app_id, account_id).update(
+            record_id, payload, expected_version=expected_version, idempotency_key=idempotency_key)
+
     async def get_record(
         self,
         record_name: str = None,

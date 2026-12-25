@@ -19,6 +19,14 @@ provides:
 This package is intended to make Acorn installable into other Python projects
 without requiring the Safebox web application.
 
+## Acorn Connect application records
+
+Trusted wallet hosts can use `wallet.app_records(app_id, account_id)` to save
+encrypted preferences and completed reports in separate collections.
+See the [Phase 1 API guide](docs/ACORN-CONNECT-APPLICATION-RECORDS.md) for
+version checks, retry receipts, size limits and the single-writer requirement.
+QR pairing and grant enforcement belong to a later gateway phase.
+
 ## Current Clear transfer milestone
 
 Acorn now receives NIP-59 kind `1059` gift wraps containing inner kind `7379`
