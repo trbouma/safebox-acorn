@@ -7976,8 +7976,17 @@ class Acorn:
             if lock_acquired:
                 await self.release_lock()
 
-    async def accept_pending_clear_receipt(self, event_id: str) -> Dict[str, Any]:
-        """Refresh one pending Clear transfer into spendable Clear proof state."""
+    async def accept_pending_clear_receipt(
+        self, event_id: str, *,
+        background_fetch_states: Callable[[str, list[str]], Awaitable[dict]] | None = None,
+    ) -> Dict[str, Any]:
+        """Refresh one pending Clear transfer into spendable Clear proof state.
+
+        A polling worker may supply a network-policy enforcing NUT-07 fetcher.
+        It must retry pending results on later passes. Interactive callers keep
+        the full relay visibility wait.
+        """
+        background = background_fetch_states is not None
 
         normalized_id = self._normalize_clear_event_ids(
             [event_id],
@@ -8071,6 +8080,20 @@ class Acorn:
                     )
                 )
             else:
+                if background_fetch_states is not None:
+                    try:
+                        state = await self.check_token_status(
+                            token, fetch_states=background_fetch_states
+                        )
+                    except Exception:
+                        # Optional check unavailable. Keep normal mint validation.
+                        state = None
+                    if state in {"SPENT", "PARTIALLY_SPENT", "PENDING"}:
+                        # Spent inputs may be OUR interrupted swap. Let swap_proofs
+                        # restore or clean up any durable intent before deferring.
+                        if not await self._load_pending_swaps():
+                            return {"accepted": False, "status": "pending",
+                                    "event_id": normalized_id, "token_status": state}
                 for proof in incoming_proofs:
                     self.known_mints[str(proof.id)] = mint
                 try:
@@ -8080,24 +8103,32 @@ class Acorn:
                         unit=unit,
                     ))
                 except RuntimeError as exc:
+                    if background and isinstance(exc, AmbiguousSwapError):
+                        raise
                     if not self._clear_swap_reports_spent_inputs(exc):
                         raise
-                    self.logger.warning(
-                        "op=accept_pending_clear_receipt "
-                        "status=waiting_for_relay_recovery event_id=%s "
-                        "mint=%s unit=%s timeout_seconds=%s",
-                        normalized_id,
-                        mint,
-                        unit,
-                        CLEAR_RECEIPT_RECOVERY_TIMEOUT_SECONDS,
-                    )
+                    if not background:
+                        self.logger.warning(
+                            "op=accept_pending_clear_receipt "
+                            "status=waiting_for_relay_recovery event_id=%s "
+                            "mint=%s unit=%s timeout_seconds=%s",
+                            normalized_id,
+                            mint,
+                            unit,
+                            CLEAR_RECEIPT_RECOVERY_TIMEOUT_SECONDS,
+                        )
                     # Delayed visibility invalidates the earlier display baseline.
                     snapshot_records = None
                     proof_records = await measure("relay_recovery", self._wait_for_clear_receipt_proof_state(
                         normalized_id,
                         mint=mint,
                         unit=unit,
+                        timeout=0 if background else CLEAR_RECEIPT_RECOVERY_TIMEOUT_SECONDS,
                     ))
+                    if not proof_records and background:
+                        # Close the race with preflight once, then release the lock.
+                        return {"accepted": False, "status": "pending",
+                                "event_id": normalized_id, "token_status": "SPENT"}
                     if not proof_records:
                         raise RuntimeError(
                             "Mint reports that the pending Clear inputs are already "

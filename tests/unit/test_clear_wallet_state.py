@@ -983,3 +983,66 @@ async def test_history_combined_read_preserves_cash_and_checks_history(monkeypat
     saved = json.loads(w.set_wallet_info.await_args.args[1])
     assert saved["cash"]["amount"] == (42 if mode == "both" else 12)
     assert saved["clear"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,journal,swap", [
+    ("SPENT", [], False), ("PARTIALLY_SPENT", [], False), ("PENDING", [], False),
+    ("SPENT", [{"id": "recover"}], True), ("UNSPENT", [], True), (None, [], True),
+])
+async def test_background_clear_retries_release_lock_and_recover_late_outputs(state, journal, swap):
+    acorn = wallet()
+    acorn.known_mints = {}
+    acorn.acquire_lock = AsyncMock()
+    acorn.release_lock = AsyncMock()
+    mint, unit, event_id = "https://clear.example", "cmu-example", "a" * 64
+    token = TokenV3(token=[TokenV3Token(mint=mint, proofs=[
+        proof(1, "incoming", "41"), proof(2, "incoming", "42"),
+    ])], unit=unit).serialize()
+    receipt = dict(event_id=event_id, amount=3, token=token, mint=mint, unit=unit, status="pending")
+    acorn.get_wallet_info = AsyncMock(return_value=json.dumps([receipt]))
+    acorn.set_wallet_info = AsyncMock()
+    acorn._load_pending_swaps = AsyncMock(return_value=journal)
+    acorn._load_clear_proof_state = AsyncMock(return_value=[])
+    acorn.swap_proofs = AsyncMock(side_effect=RuntimeError("proof is already spent"))
+    acorn.get_clear_transaction_history = AsyncMock(return_value=[])
+    acorn.add_clear_transaction_history = AsyncMock(return_value={"event_id": "c"*64, "verified": True})
+    acorn.add_clear_proof_event = AsyncMock()
+
+    async def states(base, ys):
+        if state is None:
+            raise TimeoutError()
+        values = ["SPENT", "UNSPENT"] if state == "PARTIALLY_SPENT" else [state, state]
+        return {"states": [{"Y": y, "state": value} for y, value in zip(ys, values)]}
+
+    fetch = AsyncMock(side_effect=states)
+    result = await acorn.accept_pending_clear_receipt(event_id, background_fetch_states=fetch)
+    fetch.assert_awaited_once()
+    assert fetch.await_args.args[0] == mint
+    assert result["status"] == "pending" and not result["accepted"]
+    assert acorn.swap_proofs.await_count == int(swap)
+    assert acorn._load_clear_proof_state.await_count == 1 + int(swap)
+    acorn.release_lock.assert_awaited_once()
+    acorn.set_wallet_info.assert_not_awaited()
+    acorn.add_clear_transaction_history.assert_not_awaited()
+
+    acorn._load_clear_proof_state.return_value = [{
+        "event_id": "b" * 64, "state": ClearProofState(mint=mint, unit=unit,
+            proofs=[proof(3, "active", "43")], source_receipts=[event_id]),
+    }]
+    recovered = await acorn.accept_pending_clear_receipt(event_id, background_fetch_states=fetch)
+    assert recovered["accepted"] and recovered["amount"] == 3
+    fetch.assert_awaited_once()
+    assert acorn.swap_proofs.await_count == int(swap)
+    acorn.add_clear_proof_event.assert_not_awaited()
+    acorn.add_clear_transaction_history.assert_awaited_once()
+    acorn.set_wallet_info.assert_awaited_once()
+    assert acorn.release_lock.await_count == 2
+
+    if journal:
+        acorn._load_clear_proof_state.return_value = []
+        acorn.swap_proofs.side_effect = acorn_module.AmbiguousSwapError("already spent")
+        with pytest.raises(acorn_module.AmbiguousSwapError):
+            await acorn.accept_pending_clear_receipt(event_id, background_fetch_states=fetch)
+        assert acorn.release_lock.await_count == 3
+        acorn.set_wallet_info.assert_awaited_once()
