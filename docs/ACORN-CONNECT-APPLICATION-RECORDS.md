@@ -1,9 +1,15 @@
 # Acorn Connect application records
 
-Phase 1 of [Acorn Connect](https://github.com/trbouma/mainstay/blob/main/docs/ACORN-CONNECT.md)
-provides a Python storage API for trusted wallet hosts. Taskwell is the first
-planned consumer. This release adds no network endpoint, login, pairing,
-grant, payment, background job or automatic migration.
+[Acorn Connect](https://github.com/trbouma/mainstay/blob/main/docs/ACORN-CONNECT.md)
+provides a Python storage API for trusted wallet hosts. Taskwell illustrates
+the requirement. Once an assignment has been paid for and completed, the
+user may want to keep a report and later open it without downloading every
+other assignment. Saving or reopening a report must never trigger inference,
+reserve a token or rerun a payment.
+
+Acorn stores application records independently of the harness, model,
+provider and payment method. The caller decides what to save. This storage
+change adds no automatic integration, spending permissions or migration.
 
 ## Use a collection
 
@@ -65,13 +71,46 @@ request. `AppRecordUnavailable` means the collection could not be read safely.
 Stop writes until resolved. These exceptions live in `acorn.app_records`.
 Never retry a model call or spend credits to reconcile a report.
 
-Each collection uses one versioned, signed, NIP-44 encrypted snapshot on the
-home relay under private state kind `37376`. A reserved, wallet-specific
-lookup tag separates it from personal records and wallet state. The snapshot
-includes record versions and idempotency receipts, so a save publishes them
-together. Acorn checks canonical publication and decrypts the result before
-returning success. The relay can observe the author, kind, size, timing and
-repeated use of the same coordinate. Use a trusted, backed-up home relay.
+## Encrypted index and separate events
+
+New collections use schema 2. The home relay stores signed Nostr events
+of kind `37376` encrypted to the wallet with NIP-44. Each event has one
+opaque wallet-specific `d` tag. Neither the app ID nor any record ID appears
+in a plain tag. The relay can observe the author, kind, ciphertext sizes,
+access patterns, timing and replacement of the same index coordinate.
+
+| Operation | Relay data read |
+| --- | --- |
+| List, receipt lookup or missing ID | Encrypted index only |
+| Open a saved report | Index and the selected record |
+| Save a new report | Index, staging and verification reads for this write |
+| Update preferences | As above, plus the current preference record |
+
+The encrypted index contains the scope, record IDs, types, current versions
+and receipts. Each receipt binds a request hash to its record, version
+and a digest of the validated write. The current receipt's request hash
+and scope identify the body coordinate. The body contains its own scope,
+request hash, ID, type, version and payload. Acorn checks the signature,
+author, kind, tag and those bindings, including the payload digest. An
+indexed record whose body cannot be verified raises `AppRecordUnavailable`.
+A receipt establishes that the write committed. It cannot prove continued
+availability of a body on a relay.
+
+1. Under the collection lock, read the authoritative index, check the
+   expected version and retry key, and check the proposed index size.
+2. Publish and verify the body at a fresh coordinate for that request.
+   A retry reuses an identical staged body. A different body at that
+   coordinate causes a conflict.
+3. Recheck the previous index and publish its replacement with the new
+   entry and receipt together. Verify the canonical encrypted event by
+   reading it back. This index update commits the new version.
+
+An interruption before step 3 leaves the previous index authoritative.
+Unreferenced bodies stay invisible to the API. After a lost index
+acknowledgement the receipt may already exist. Retain all events when
+backing up the home relay. Old preference versions and abandoned writes
+may remain on the relay. There is no automatic garbage collection or
+historical-version API. The index is essential for discovery.
 
 **Single writer required.** Acorn serializes competing writes within one
 asyncio event loop. Relay replacement cannot enforce distributed compare
@@ -79,11 +118,37 @@ and swap or detect a relay hiding the latest snapshot. The gateway must
 serialize each wallet/application/account across workers, reconcile uncertain
 writes before proceeding and prevent independent writers or stale replicas.
 
-Each payload is limited to 16 KiB of serialized UTF-8 JSON. The entire pilot
-collection is limited to 48 KiB including receipts, with at most 128 distinct
-successful writes over its lifetime. Acorn rejects excess writes before
-publication and retains existing receipts. Plan a storage upgrade before
-using this design for large or frequently edited collections.
+Each payload is limited to 16 KiB of serialized UTF-8 JSON. The index
+has its own 48 KiB limit and retains up to 128 successful writes, including
+preference edits. Large IDs can fill the index sooner. Reports no longer
+share a single 48 KiB payload budget. The index remains bounded and is
+rewritten on each change.
+
+## Existing collections and explicit migration
+
+Schema 1 stores records and receipts together under the original 48 KiB
+limit. Existing collections keep that format on reads and writes. Schema 2
+uses the same collection coordinate for its index, so there is only one
+authoritative head. Older Acorn releases cannot read schema 2. Upgrade
+all readers and writers before creating new collections or migrating.
+
+Back up the relay, reconcile pending writes, and take the same exclusive
+gateway lock used for writes. For a single authorized collection run
+
+```python
+records = wallet.app_records("taskwell", "acct_7d32a6")
+await records.migrate()
+```
+
+Migration validates the current receipts and stages one event for each
+current record. It replaces the snapshot only after all bodies verify.
+Record IDs, versions and original receipts survive. Earlier preferences
+that were already replaced in schema 1 cannot be recovered from receipts.
+After interruption, retry the same migration under the lock. Repeating
+it on an indexed or absent collection publishes nothing. Verify with
+`list()` and `get()` for each record before releasing the lock.
+There is no automatic downgrade. Do not restore a stale snapshot over
+newer committed writes.
 
 ## Authorization boundary
 

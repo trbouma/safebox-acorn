@@ -23,9 +23,14 @@ without requiring the Safebox web application.
 
 Trusted wallet hosts can use `wallet.app_records(app_id, account_id)` to save
 encrypted preferences and completed reports in separate collections.
-See the [Phase 1 API guide](docs/ACORN-CONNECT-APPLICATION-RECORDS.md) for
-version checks, retry receipts, size limits and the single-writer requirement.
-QR pairing and grant enforcement belong to a later gateway phase.
+New collections use an encrypted index and one independently encrypted
+event per record version. Listing reports reads only the index. Opening a
+report retrieves its body without downloading the other reports. Existing
+snapshots remain readable and writable until explicitly migrated.
+
+See the [application records guide](docs/ACORN-CONNECT-APPLICATION-RECORDS.md)
+for migration, retry receipts, limits and the single-writer requirement.
+Pairing and grant enforcement remain the gateway's responsibility.
 
 ## Current Clear transfer milestone
 

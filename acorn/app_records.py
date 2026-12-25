@@ -86,10 +86,20 @@ def _payload(kind, value):
         raise ValueError("Invalid or sensitive application record payload") from None
 
 
-class _Record(_Strict):
+class _Entry(_Strict):
     record_type: Literal["report", "preferences"]
     version: int = Field(ge=1, le=MAX_WRITES)
+
+
+class _Record(_Entry):
     payload: dict
+
+
+class _Body(_Record):
+    schema_version: Literal[2]
+    scope: str
+    request: str
+    record_id: str
 
 
 class _Receipt(_Strict):
@@ -101,10 +111,9 @@ class _Receipt(_Strict):
         return {"record_id": self.record_id, "version": self.version}
 
 
-class _Collection(_Strict):
-    schema_version: Literal[1]
+class _Manifest(_Strict):
     scope: str
-    records: dict[str, _Record] = Field(max_length=MAX_WRITES)
+    records: dict[str, _Entry] = Field(max_length=MAX_WRITES)
     receipts: dict[str, _Receipt] = Field(max_length=MAX_WRITES)
 
     def check(self, scope):
@@ -113,7 +122,8 @@ class _Collection(_Strict):
         expected = set()
         for name, row in self.records.items():
             _identifier(name)
-            _payload(row.record_type, row.payload)
+            if isinstance(row, _Record):
+                _payload(row.record_type, row.payload)
             if row.record_type == "report" and row.version != 1:
                 raise ValueError
             expected.update((name, v) for v in range(1, row.version + 1))
@@ -123,6 +133,32 @@ class _Collection(_Strict):
             expected.remove((receipt.record_id, receipt.version))
         if expected:
             raise ValueError
+
+    def pointer(self, name):
+        # The latest receipt already binds the version and content. Reuse its
+        # request hash as the locator rather than storing a second pointer.
+        version = self.records[name].version
+        return next(k for k, r in self.receipts.items()
+                    if r.record_id == name and r.version == version)
+
+
+class _Collection(_Manifest):
+    schema_version: Literal[1]
+    records: dict[str, _Record] = Field(max_length=MAX_WRITES)
+
+
+class _Index(_Manifest):
+    schema_version: Literal[2]
+
+
+_MANIFEST = TypeAdapter(Annotated[_Collection | _Index, Field(discriminator="schema_version")])
+
+
+def _serialize(data):
+    raw = _encode(data.model_dump())
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Application collection size limit reached")
+    return raw.decode()
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
@@ -143,32 +179,70 @@ class AppRecords:
     def _label(self):
         return "__acorn_app_v1_" + self._scope
 
-    async def _read(self):
+    def _body_label(self, request):
+        return "__acorn_app_record_v2_" + _digest([self._scope, request])
+
+    def _lock(self):
+        # The gateway must still serialize writers across processes.
+        key = (asyncio.get_running_loop(), self._wallet.pubkey_hex, self._scope)
+        return _LOCKS.setdefault(key, asyncio.Lock())
+
+    async def _fetch(self, label):
         w = self._wallet
-        coordinate = w._record_label_hash(self._label)
+        coordinate = w._record_label_hash(label)
         try:
             event = await w._async_get_wallet_info(w._record_lookup_filter(coordinate, KIND), coordinate)
             if event is None:
-                return _Collection(schema_version=1, scope=self._scope, records={}, receipts={}), None
+                return None, None
             if (event.kind != KIND or event.pub_key != w.pubkey_hex
                     or list(event.tags) != [["d", coordinate]] or not event.is_valid()):
                 raise ValueError
             raw = NIP44Encrypt(w.k).decrypt(event.content, w.pubkey_hex)
             if len(raw.encode()) > MAX_BYTES:
                 raise ValueError
-            data = _Collection.model_validate_json(raw)
-            data.check(self._scope)
-            return data, w._event_timestamp(event)
+            return raw, w._event_timestamp(event)
         except Exception:
-            # Never treat failed decryption, invalid signatures or relay errors as absence.
+            raise AppRecordUnavailable("Cannot verify application event") from None
+
+    async def _read(self):
+        # Keep the original collection coordinate as the single commit point.
+        previous = await self._fetch(self._label)
+        raw, _ = previous
+        if raw is None:
+            return _Index(schema_version=2, scope=self._scope, records={}, receipts={}), previous
+        try:
+            data = _MANIFEST.validate_json(raw)
+            data.check(self._scope)
+            return data, previous
+        except Exception:
             raise AppRecordUnavailable("Cannot verify application collection") from None
 
+    async def _record(self, data, name):
+        entry = data.records[name]
+        if isinstance(data, _Collection):
+            return entry
+        request = data.pointer(name)
+        raw, _ = await self._fetch(self._body_label(request))
+        try:
+            body = _Body.model_validate_json(raw)
+            if (body.scope != self._scope or body.request != request or body.record_id != name
+                    or body.version != entry.version or body.record_type != entry.record_type):
+                raise ValueError
+            clean = _payload(body.record_type, body.payload)
+            if _digest([name, entry.record_type, clean, entry.version - 1]) != data.receipts[request].digest:
+                raise ValueError
+            return _Record(**entry.model_dump(), payload=clean)
+        except Exception:
+            raise AppRecordUnavailable("Cannot verify indexed application record") from None
+
     async def get(self, record_id: str):
-        """Fetch one record including its content, or None for a missing ID."""
+        """Fetch the committed version. A dangling index entry is an error."""
         _identifier(record_id)
         data, _ = await self._read()
-        row = data.records.get(record_id)
-        return {"record_id": record_id, **row.model_dump()} if row else None
+        if record_id not in data.records:
+            return None
+        row = await self._record(data, record_id)
+        return {"record_id": record_id, **row.model_dump()}
 
     async def list(self):
         """Return deterministic metadata only, without payloads or relay identifiers."""
@@ -198,11 +272,7 @@ class AppRecords:
         request = _digest(_identifier(key))
         clean = _payload(kind, payload)
         digest = _digest([record_id, kind, clean, expected])
-        w = self._wallet
-        # Serialize handles sharing this event loop. An external gateway must
-        # serialize across workers since a relay has no conditional write.
-        lock_key = (asyncio.get_running_loop(), w.pubkey_hex, self._scope)
-        async with _LOCKS.setdefault(lock_key, asyncio.Lock()):
+        async with self._lock():
             data, previous = await self._read()
             prior = data.receipts.get(request)
             if prior:
@@ -216,21 +286,65 @@ class AppRecords:
                 raise ValueError("Application collection write limit reached")
             version = expected + 1
             receipt = _Receipt(digest=digest, record_id=record_id, version=version)
-            data.records[record_id] = _Record(record_type=kind, version=version, payload=clean)
+            if row and isinstance(data, _Index):
+                # Never replace a dangling or corrupt preference.
+                await self._record(data, record_id)
+            record = _Record(record_type=kind, version=version, payload=clean)
+            data.records[record_id] = (record if isinstance(data, _Collection)
+                                       else _Entry(record_type=kind, version=version))
             data.receipts[request] = receipt
-            raw = _encode(data.model_dump())
-            if len(raw) > MAX_BYTES:
-                raise ValueError("Application collection size limit reached")
-            try:
-                result = await w.set_wallet_info(
-                    self._label, raw.decode(), record_kind=KIND, verify=True,
-                    preflight_existing=False, previous_created_at=previous,
-                )
-                if not result["verified"]:
-                    raise ValueError
-                observed, _ = await self._read()
-                if observed != data:
-                    raise ValueError
-            except Exception:
-                raise AppRecordPending("Save unconfirmed. Retry with the same request and key") from None
+            raw = _serialize(data)  # Check capacity before staging anything.
+            if isinstance(data, _Index):
+                await self._stage(data, record_id, record)
+            await self._commit(raw, previous)
             return receipt.result()
+
+    async def _publish(self, label, raw, previous=None):
+        try:
+            result = await self._wallet.set_wallet_info(
+                label, raw, record_kind=KIND, verify=True,
+                preflight_existing=False, previous_created_at=previous,
+            )
+            if not result["verified"]:
+                raise ValueError
+            observed, _ = await self._fetch(label)
+            if observed != raw:
+                raise ValueError
+        except Exception:
+            raise AppRecordPending("Publication unconfirmed. Retry the identical operation") from None
+
+    async def _stage(self, index, name, record):
+        request = index.pointer(name)
+        label = self._body_label(request)
+        body = _Body(schema_version=2, scope=self._scope, request=request,
+                     record_id=name, **record.model_dump())
+        raw = _serialize(body)
+        saved, _ = await self._fetch(label)
+        if saved is None:
+            await self._publish(label, raw)
+        elif saved != raw:
+            raise AppRecordConflict("Staged application record does not match request")
+
+    async def _commit(self, raw, previous):
+        # Check for intervening writes during staging. This is not relay CAS.
+        if await self._fetch(self._label) != previous:
+            raise AppRecordConflict("Collection changed during publication")
+        await self._publish(self._label, raw, previous[1])
+
+    async def migrate(self):
+        """Explicitly convert a v1 snapshot. Safe to resume with the same collection."""
+        async with self._lock():
+            old, previous = await self._read()
+            if isinstance(old, _Index):
+                return
+            index = _Index(schema_version=2, scope=self._scope, receipts=old.receipts,
+                           records={name: _Entry(record_type=r.record_type, version=r.version)
+                                    for name, r in old.records.items()})
+            raw = _serialize(index)
+            for name, row in old.records.items():
+                digest = _digest([name, row.record_type, row.payload, row.version - 1])
+                if index.receipts[index.pointer(name)].digest != digest:
+                    raise AppRecordUnavailable("Cannot verify legacy receipt")
+            for name, row in old.records.items():
+                await self._stage(index, name, row)
+            await self._commit(raw, previous)
