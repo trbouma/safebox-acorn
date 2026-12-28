@@ -101,6 +101,7 @@ Options:
 Commands:
   abandon-transfer             Abandon one pending incoming cash receipt,...
   accept_token                 Accept cashu token
+  token-convert                Convert a Cashu V4 token locally for sharing.
   acquirelock                  acquire lock
   balance                      show balance
   burn                         Burn this wallet's relay data and remove...
@@ -178,9 +179,26 @@ Options:
   --help         Show this message and exit.
 ```
 
+## acorn token-convert { #token-convert }
+
+```text
+Usage: acorn token-convert [OPTIONS]
+  --to [bech32m|cashuB]  Required
+```
+
+Paste one token at the hidden prompt or pipe it on standard input.
+The output is spendable bearer value. Keep it private. On macOS, use
+`acorn token-convert --to bech32m | pbcopy` to copy the result without
+printing it. For a recipient using a standard wallet, convert back with
+`acorn token-convert --to cashuB | pbcopy`.
+
+This offline command exchanges no proofs. Both strings spend the same funds.
+The alphanumeric `cashub1` format is an Acorn extension. Verify the recipient
+supports it before sharing. Legacy `cashuA` tokens cannot be converted.
+
 ## acorn accept_token { #accept-token }
 
-Accepts a Cashu token, including supported cashuA/cashuB encodings. The token is bearer value and this positional argument may appear in process listings or shell history. This changes wallet state.
+Accepts a Cashu token, including cashuA, cashuB and Acorn cashub1 encodings. The token is bearer value and this positional argument may appear in process listings or shell history. This changes wallet state.
 
 ```text
 Usage: acorn accept_token [OPTIONS] TOKEN

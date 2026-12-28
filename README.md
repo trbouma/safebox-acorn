@@ -19,6 +19,30 @@ provides:
 This package is intended to make Acorn installable into other Python projects
 without requiring the Safebox web application.
 
+## Sharing a Cashu token as one word
+
+Use [acorn token-convert](website/cli/commands.md#token-convert) to share a
+Cash or Clear token as a single alphanumeric string. The recipient needs
+support for this optional Acorn format. Keep using standard `cashuB` for
+other wallets and payment APIs. Both forms carry the same bearer funds.
+
+```python
+from acorn.token_codec import cashub_to_bech32m, bech32m_to_cashub, decode_cashu_token
+
+shared = cashub_to_bech32m(existing_cashub)
+assert bech32m_to_cashub(shared) == existing_cashub
+parsed = decode_cashu_token(shared)
+```
+
+For a token object, choose `encode_cashu_token(token, "bech32m")` explicitly.
+Automatic encoding still prefers V4 with the existing V3 fallback.
+The Acorn envelope uses the HRP `cashub`, separator `1`, one five-bit word
+for the original Base64 padding count (0–2), the unchanged CBOR bytes
+converted from eight to five bits with zero padding, and the six Bech32m
+checksum characters. It permits more than 90 characters while bounding the
+reconstructed token to 128 KiB. The checksum detects transcription errors.
+It provides neither confidentiality nor proof that funds remain unspent.
+
 ## Acorn Connect application records
 
 Trusted wallet hosts can use `wallet.app_records(app_id, account_id)` to save

@@ -18,7 +18,7 @@ def token(unit="sat", fmt="cashuB", secrets=("smartthing-test", "second")):
 
 
 @pytest.mark.parametrize("unit", ["sat", "cmu-example"])
-@pytest.mark.parametrize("fmt", ["cashuA", "cashuB"])
+@pytest.mark.parametrize("fmt", ["cashuA", "cashuB", "bech32m"])
 @pytest.mark.parametrize("states,expected", [
     (["UNSPENT", "UNSPENT"], "UNSPENT"), (["SPENT", "SPENT"], "SPENT"),
     (["SPENT", "UNSPENT"], "PARTIALLY_SPENT"), (["PENDING", "SPENT"], "PENDING")])

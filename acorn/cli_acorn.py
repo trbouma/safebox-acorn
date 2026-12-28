@@ -572,6 +572,8 @@ def _format_proof_check(report: dict) -> str:
 @click.pass_context
 def cli(ctx, config_path, verbose):
     global file_path, config_directory, CONFIG_LOAD_ERROR, LOGGING_LEVEL
+    if ctx.invoked_subcommand == 'token-convert':
+        return  # Local conversion needs no configured wallet.
     if ctx.invoked_subcommand in {'test-protected-relay', 'test-personal-records', 'relay-policy'}:
         _configure_cli_logging(verbose)
         return  # Disposable keys only: do not load or harden wallet configuration.
@@ -2812,6 +2814,25 @@ def zap(amount:int, event, comment, relays):
     except Exception as exc:
         click.echo(f"Zap failed: {exc}")
 
+@click.command("token-convert", help="Convert a Cashu V4 token locally for sharing.")
+@click.option("--to", type=click.Choice(["bech32m", "cashuB"]), required=True)
+def token_convert(to):
+    from acorn.token_bech32m import MAX_SHARED, bech32m_to_cashub, cashub_to_bech32m
+
+    source = sys.stdin
+    if source.isatty():
+        token = _prompt_secret("Paste private token")
+    else:
+        token = source.read(MAX_SHARED + 16)
+        if len(token) >= MAX_SHARED + 16:
+            raise click.ClickException("Token input too long.")
+    try:
+        result = cashub_to_bech32m(token) if to == "bech32m" else bech32m_to_cashub(token)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(result)
+
+
 @click.command("accept_token", help="Accept cashu token")
 @click.argument('token')
 def accept_token(token):
@@ -3485,6 +3506,7 @@ cli.add_command(receive_ecash)
 cli.add_command(receive_clear)
 cli.add_command(delete_ecash_transfers)
 cli.add_command(zap)
+cli.add_command(token_convert)
 cli.add_command(accept_token)
 cli.add_command(issue_token)
 cli.add_command(send)
