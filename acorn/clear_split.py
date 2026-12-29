@@ -213,7 +213,9 @@ async def _prepare(wallet, intent, ys):
         or sweep._fee(active[0]) != 0
     ):
         raise ValueError("Require the selected active, zero-fee Clear keyset")
-    return await _prepare_swap(wallet, intent, ys, fee=0)
+    swap = await _prepare_swap(wallet, intent, ys, fee=0)
+    swap["proof_count_after"] = sum(p.id == keyset for p in own) + swap["payment_count"]
+    return swap
 
 
 async def _prepare_swap(wallet, intent, ys, *, fee, input_amounts=()):
@@ -331,6 +333,7 @@ def _publication(wallet, row, proofs):
         "state": "publishing",
         "change_token": token,
         "events": [event.data(), history.data()],
+        "proof_count_after": row["swap"].get("proof_count_after"),
     }
 
 
@@ -409,7 +412,7 @@ async def _deliver(wallet, journal, row, _resumed):
     for event in row["events"]:
         await _publish(wallet, event)
     await wallet._publish_balance_snapshot_best_effort(refresh_clear=True)
-    return journal._save(
+    completed = journal._save(
         {
             "ref": row["ref"],
             "intent": row["intent"],
@@ -420,6 +423,13 @@ async def _deliver(wallet, journal, row, _resumed):
         },
         row,
     )
+    from . import clear_consolidation
+
+    intent = row["intent"]
+    clear_consolidation.schedule(
+        wallet, intent["mint"], intent["unit"], intent["keyset"], row.get("proof_count_after")
+    )
+    return completed
 
 
 async def _execute(

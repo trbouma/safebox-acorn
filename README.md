@@ -103,6 +103,22 @@ can split a larger incoming token in one recoverable mint swap. Only the
 price enters the receiving wallet. The payer gets a fresh token for the
 remainder.
 
+### Automatic Clear proof consolidation
+
+After a Clear receipt or a payment with change is saved, Acorn schedules
+background consolidation at **64 eligible proofs** for the same mint, credit
+unit and active keyset. Set `clear_consolidation_threshold=128` when creating
+an `Acorn` to change the trigger, or pass `None` to disable automatic work.
+The minimum threshold is 2. Short-lived applications can call
+`await wallet.wait_for_clear_consolidation()` before closing their event loop.
+
+Acorn uses blinded swaps of up to 128 inputs on zero-fee Clear keysets
+with mint restore support. It leaves sat balances and customer change alone.
+An encrypted checkpoint preserves the original outputs across interruptions.
+To resume a batch, call `await wallet.consolidate_clear_proofs(mint, unit, keyset)`.
+If the mint cannot confirm the swap, Acorn retains the checkpoint for review
+and defers further consolidation. Do not resubmit the payment.
+
 [Read the Clear Transfer Wallet Milestone](./docs/CLEAR-TRANSFER-WALLET-MILESTONE-2026-08-17.md).
 
 Record listings request up to 1,024 relay events by default. This is a

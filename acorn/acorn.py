@@ -11,6 +11,7 @@ import bolt11
 import aioconsole
 import logging
 import httpx
+from acorn import clear_consolidation
 from acorn.mint_checks import checkstate, MintRateLimitedError
 from acorn.relay_access import auth_relays, pool as wallet_relay_pool, ACCESS_ERRORS
 import math
@@ -350,6 +351,7 @@ INTERNAL_RECORD_LABELS: frozenset[str] = frozenset(
         RECORD_CATALOG_LABEL,
         CONTINUITY_RECEIPTS_LABEL,
         CLEAR_RECEIPTS_LABEL,
+        clear_consolidation.LABEL,
         "default",
         DEFERRED_RECOVERY_LABEL,
         RECORD_PROTECTION_STATUS_LABEL,
@@ -468,6 +470,7 @@ def powers_of_2_sum(amount):
 
     return "hello"
 class Acorn:
+    clear_consolidation_threshold: int | None = 64
     # Safe attachment preservation and public-only record capability reads.
     record_workflows_version = 1
     k: Keys
@@ -632,7 +635,13 @@ class Acorn:
                     record_limit: int | None = None,
                     service_context_npub: str | None = None,
                     relay_auth_relays: List[str] | None = None,
-                    auto_home_relay_auth: bool = True) -> None:
+                    auto_home_relay_auth: bool = True,
+                    clear_consolidation_threshold: int | None = 64) -> None:
+        if clear_consolidation_threshold is not None and (
+            type(clear_consolidation_threshold) is not int or clear_consolidation_threshold < 2
+        ):
+            raise ValueError("clear_consolidation_threshold must be an integer >= 2 or None")
+        self.clear_consolidation_threshold = clear_consolidation_threshold
         
         self.max_proof_event_size = max_proof_event_size
         self.relay_auth_relays = auth_relays(relay_auth_relays)
@@ -4059,6 +4068,14 @@ class Acorn:
                 unique.setdefault((str(proof.id), str(proof.secret)), proof)
         return list(unique.values())
 
+    async def consolidate_clear_proofs(self, mint: str, unit: str, keyset: str) -> int:
+        """Resume interrupted maintenance and consolidate eligible Clear proof batches."""
+        return await clear_consolidation.run(self, mint, unit, keyset)
+
+    async def wait_for_clear_consolidation(self) -> None:
+        """Let scheduled maintenance finish before closing a short-lived event loop."""
+        await clear_consolidation.wait(self)
+
     async def get_clear_balances(self) -> List[dict]:
         """Return spendable Clear balances grouped by exact mint and CMU."""
 
@@ -5180,7 +5197,7 @@ class Acorn:
             )
             if label == WALLET_LOCK_LABEL:
                 raise RuntimeError("Cannot decrypt wallet lock") from exc
-            if label in (PENDING_SWAPS_LABEL, CLEAR_RECEIPTS_LABEL):
+            if label in (PENDING_SWAPS_LABEL, CLEAR_RECEIPTS_LABEL, clear_consolidation.LABEL):
                 raise RuntimeError("Cannot decrypt wallet recovery journal") from exc
             return None
 
@@ -8222,6 +8239,7 @@ class Acorn:
             await measure("receipt_save", self._write_clear_journal(
                 CLEAR_RECEIPTS_LABEL, json.dumps(receipts, separators=(",", ":")), read,
             ))
+            clear_consolidation.after_receipt(self, mint, unit, refreshed_proofs, snapshot_records)
             return {
                 "status": "OK",
                 "event_id": normalized_id,
